@@ -2,12 +2,11 @@ import {
   App,
   applyDocumentTheme,
   applyHostStyleVariables,
-} from "@modelcontextprotocol/ext-apps";
+} from "@modelcontextprotocol/ext-apps/app-with-deps";
 
-const STATE_VERSION = 2;
-const app = new App({ name: "quick-toggle", version: "1.6.0" }, {});
+const STATE_VERSION = 3;
+const app = new App({ name: "quick-toggle", version: "1.7.0" }, {});
 
-const appShellEl = document.getElementById("app-shell");
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
 const scopeSelectEl = document.getElementById("scope-select");
@@ -22,6 +21,9 @@ const skillsCountEl = document.getElementById("skills-count");
 const skillsListEl = document.getElementById("skills-list");
 const toggleAddSkillBtn = document.getElementById("toggle-add-skill-btn");
 const addSkillDrawerEl = document.getElementById("add-skill-drawer");
+const togglePackSkillsBtn = document.getElementById("toggle-pack-skills-btn");
+const packSkillsDrawerEl = document.getElementById("pack-skills-drawer");
+const packSkillsChecklistEl = document.getElementById("pack-skills-checklist");
 
 const mcpsSectionEl = document.getElementById("mcps-section");
 const mcpsCountEl = document.getElementById("mcps-count");
@@ -29,12 +31,14 @@ const mcpsListEl = document.getElementById("mcps-list");
 const toastEl = document.getElementById("toast");
 
 let currentState = null;
+let lastRenderedFingerprint = "";
 let selectedScope = "global";
 let lastActiveProjectId = null;
 let isLoading = false;
 let isSyncingSilent = false;
+let isAppConnected = false;
 let toastTimer = null;
-let liveStateRendered = false;
+let liveStateConfirmed = false;
 
 // 宿主回放的面板标识（仅用于给后端定位当前属于哪个会话/项目面板，绝不渲染过期旧快照）
 let capturedPanelToken = "";
@@ -64,8 +68,27 @@ function computePanelSig(sc) {
   return `${gen}|${scope}#J[${projPart}]#P[${pPart}]#S[${sPart}]#M[${mPart}]`;
 }
 
-function revealShell() {
-  appShellEl.classList.remove("is-booting");
+function stateFingerprint(st) {
+  if (!st || typeof st !== "object") return "";
+  const scope = String(st.selectedScope || "");
+  const active = String(st.activeProjectId || "");
+  const projs = Array.isArray(st.projects)
+    ? st.projects.map((p) => `${p.id}:${p.name}:${p.isCurrent ? 1 : 0}:${p.enabledCount}`).join("|")
+    : "";
+  const plugins = Array.isArray(st.plugins)
+    ? st.plugins
+        .map((p) => `${p.id}:${p.name}:${p.enabled ? 1 : 0}:${p.globalEnabled ? 1 : 0}:${p.sourceLabel}`)
+        .join("|")
+    : "";
+  const skills = Array.isArray(st.skills)
+    ? st.skills
+        .map((s) => `${s.id}:${s.name}:${s.enabled ? 1 : 0}:${s.globalEnabled ? 1 : 0}:${s.sourceLabel}`)
+        .join("|")
+    : "";
+  const mcps = Array.isArray(st.mcps)
+    ? st.mcps.map((m) => `${m.id}:${m.name}:${m.enabled ? 1 : 0}:${m.sourceLabel}`).join("|")
+    : "";
+  return `${scope}@@${active}@@${projs}@@${plugins}@@${skills}@@${mcps}`;
 }
 
 function showToast(message, isInfo = false) {
@@ -76,7 +99,7 @@ function showToast(message, isInfo = false) {
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.classList.remove("visible");
-  }, 3600);
+  }, 3400);
 }
 
 function setRefreshing(loading, showSpinner = true) {
@@ -118,6 +141,11 @@ function updateSummaryText(summary) {
   skillsCountEl.textContent = `${sCount}/${sTotal}`;
   if (mcpsCountEl) mcpsCountEl.textContent = `${mCount}/${mTotal}`;
   disableAllBtn.disabled = pCount === 0;
+  togglePackSkillsBtn.classList.toggle("hidden", sTotal === 0);
+  if (sTotal === 0) {
+    packSkillsDrawerEl.classList.add("hidden");
+    togglePackSkillsBtn.textContent = "打包为插件";
+  }
 }
 
 function renderScopeOptions(state) {
@@ -146,8 +174,14 @@ function renderScopeOptions(state) {
 }
 
 function createItemRow(item, category) {
+  const isGlobalScope = selectedScope === "global";
+  const isGlobalOn = Boolean(item.globalEnabled);
+  const isEffectivelyOn = Boolean(item.enabled) || (!isGlobalScope && isGlobalOn);
+
   const row = document.createElement("div");
-  row.className = `item-row${item.enabled ? "" : " is-disabled"}`;
+  row.className = `item-row${isEffectivelyOn ? "" : " is-disabled"}`;
+  row.dataset.id = item.id || "";
+  row.dataset.category = category;
 
   const main = document.createElement("div");
   main.className = "item-main";
@@ -164,32 +198,215 @@ function createItemRow(item, category) {
   main.appendChild(nameSpan);
   main.appendChild(tagSpan);
 
+  const controls = document.createElement("div");
+  controls.className = "item-controls";
+
+  // 在项目视图下，对每一个插件和独立 Skill 提供「一键全局开启 / 关闭」胶囊按钮
+  if (!isGlobalScope && (category === "plugin" || category === "skill")) {
+    const globalBtn = document.createElement("button");
+    globalBtn.type = "button";
+    globalBtn.className = `global-pill-btn${isGlobalOn ? " is-global-on" : ""}`;
+    globalBtn.dataset.action = "toggle-global";
+    globalBtn.dataset.id = item.id || "";
+    globalBtn.dataset.category = category;
+    globalBtn.textContent = isGlobalOn ? "全局已开" : "全局";
+    globalBtn.title = isGlobalOn
+      ? `已全局开启 ${item.name}（所有对话与项目生效），点击可关闭全局`
+      : `一键全局开启 ${item.name}（所有对话与项目生效）`;
+    controls.appendChild(globalBtn);
+  }
+
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
   toggleBtn.className = "toggle-switch";
+  toggleBtn.dataset.action = "toggle-scope";
+  toggleBtn.dataset.id = item.id || "";
+  toggleBtn.dataset.category = category;
   toggleBtn.setAttribute("role", "switch");
   toggleBtn.setAttribute("aria-checked", item.enabled ? "true" : "false");
   toggleBtn.setAttribute("aria-label", `${item.enabled ? "关闭" : "开启"} ${item.name}`);
+  toggleBtn.title = isGlobalScope
+    ? `${item.enabled ? "关闭" : "一键全局开启"} ${item.name}`
+    : `${item.enabled ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
 
   const thumb = document.createElement("span");
   thumb.className = "toggle-thumb";
   toggleBtn.appendChild(thumb);
 
-  toggleBtn.addEventListener("click", async () => {
-    const nextEnabled = !item.enabled;
-    item.enabled = nextEnabled;
-    toggleBtn.setAttribute("aria-checked", nextEnabled ? "true" : "false");
-    row.classList.toggle("is-disabled", !nextEnabled);
-    if (currentState?.summary) {
-      const delta = nextEnabled ? 1 : -1;
-      if (category === "plugin") currentState.summary.enabledPlugins += delta;
-      else if (category === "skill") currentState.summary.enabledSkills += delta;
-      else currentState.summary.enabledMcps += delta;
-      updateSummaryText(currentState.summary);
+  controls.appendChild(toggleBtn);
+  row.appendChild(main);
+  row.appendChild(controls);
+  return row;
+}
+
+function renderList(container, items, category, emptyText) {
+  container.replaceChildren();
+  if (!items || items.length === 0) {
+    if (emptyText) {
+      const empty = document.createElement("div");
+      empty.className = "empty-hint";
+      empty.textContent = emptyText;
+      container.appendChild(empty);
+    }
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const item of items) {
+    frag.appendChild(createItemRow(item, category));
+  }
+  container.appendChild(frag);
+}
+
+function populatePackSkillsChecklist() {
+  packSkillsChecklistEl.replaceChildren();
+  const skills = Array.isArray(currentState?.skills) ? currentState.skills : [];
+  if (skills.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "empty-hint";
+    empty.textContent = "当前没有可打包的独立 Skill";
+    packSkillsChecklistEl.appendChild(empty);
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const s of skills) {
+    const label = document.createElement("label");
+    label.className = "pack-skill-item";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = true;
+    cb.value = s.dirName || s.name;
+    const span = document.createElement("span");
+    span.className = "pack-skill-name";
+    span.textContent = `${s.name}（${s.sourceLabel}）`;
+    label.appendChild(cb);
+    label.appendChild(span);
+    frag.appendChild(label);
+  }
+  packSkillsChecklistEl.appendChild(frag);
+}
+
+function renderState(state, { force = false } = {}) {
+  if (!state) return;
+  const nextFp = stateFingerprint(state);
+  currentState = state;
+  if (typeof state.activeProjectId === "string") {
+    lastActiveProjectId = state.activeProjectId;
+  }
+  selectedScope = state.selectedScope || selectedScope || "global";
+
+  // 内容完全一致时跳过整表重建，避免切换瞬间多余重绘或闪烁
+  if (!force && nextFp === lastRenderedFingerprint) {
+    return;
+  }
+  lastRenderedFingerprint = nextFp;
+
+  renderScopeOptions(state);
+  updateSummaryText(state.summary);
+
+  renderList(pluginsListEl, state.plugins, "plugin", "暂无插件，点击右上角「+ 添加」导入或新建");
+  renderList(skillsListEl, state.skills, "skill", "暂无独立 Skill，点击右上角「+ 添加」导入或新建");
+
+  const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
+  mcpsSectionEl.classList.toggle("hidden", !hasMcps);
+  if (hasMcps) renderList(mcpsListEl, state.mcps, "mcp", "");
+
+  if (!packSkillsDrawerEl.classList.contains("hidden")) {
+    populatePackSkillsChecklist();
+  }
+}
+
+function findItemInState(category, id) {
+  if (!currentState) return null;
+  const list =
+    category === "plugin"
+      ? currentState.plugins
+      : category === "skill"
+        ? currentState.skills
+        : currentState.mcps;
+  if (!Array.isArray(list)) return null;
+  return list.find((it) => it.id === id) || null;
+}
+
+async function handleRowAction(btn) {
+  const action = btn.dataset.action;
+  const category = btn.dataset.category;
+  const id = btn.dataset.id;
+  if (!action || !category || !id) return;
+  if (!isAppConnected) {
+    showToast("正在连接面板，请稍候半秒再试", true);
+    return;
+  }
+
+  const item = findItemInState(category, id);
+  if (!item) return;
+
+  const row = btn.closest(".item-row");
+  btn.disabled = true;
+
+  try {
+    if (action === "toggle-global") {
+      const nextGlobal = !Boolean(item.globalEnabled);
+      item.globalEnabled = nextGlobal;
+      btn.classList.toggle("is-global-on", nextGlobal);
+      btn.textContent = nextGlobal ? "全局已开" : "全局";
+      if (row) {
+        row.classList.toggle("is-disabled", !item.enabled && !nextGlobal);
+      }
+
+      let result;
+      if (category === "plugin") {
+        result = await app.callServerTool({
+          name: "toggle_plugin",
+          arguments: {
+            pluginName: item.pluginName || item.name,
+            enabled: nextGlobal,
+            returnScope: selectedScope,
+          },
+        });
+      } else {
+        result = await app.callServerTool({
+          name: "toggle_global_skill",
+          arguments: {
+            id: item.id,
+            dirName: item.dirName || item.name,
+            enabled: nextGlobal,
+            scope: selectedScope,
+          },
+        });
+      }
+
+      const payload = result?.structuredContent;
+      if (payload?.state) {
+        renderState(payload.state, { force: true });
+      }
+      if (payload && payload.ok === false && payload.error) {
+        showToast(payload.error, false);
+      } else {
+        showToast(
+          nextGlobal ? `已一键全局开启「${item.name}」` : `已关闭「${item.name}」的全局开启`,
+          true
+        );
+      }
+      return;
     }
 
-    toggleBtn.disabled = true;
-    try {
+    if (action === "toggle-scope") {
+      const nextEnabled = !item.enabled;
+      item.enabled = nextEnabled;
+      if (selectedScope === "global") item.globalEnabled = nextEnabled;
+      btn.setAttribute("aria-checked", nextEnabled ? "true" : "false");
+      if (row) {
+        const effOn = nextEnabled || (selectedScope !== "global" && Boolean(item.globalEnabled));
+        row.classList.toggle("is-disabled", !effOn);
+      }
+      if (currentState?.summary) {
+        const delta = nextEnabled ? 1 : -1;
+        if (category === "plugin") currentState.summary.enabledPlugins += delta;
+        else if (category === "skill") currentState.summary.enabledSkills += delta;
+        else currentState.summary.enabledMcps += delta;
+        updateSummaryText(currentState.summary);
+      }
+
       let result;
       if (category === "plugin") {
         if (selectedScope === "global") {
@@ -198,6 +415,7 @@ function createItemRow(item, category) {
             arguments: {
               pluginName: item.pluginName || item.name,
               enabled: nextEnabled,
+              returnScope: "global",
             },
           });
         } else {
@@ -224,65 +442,34 @@ function createItemRow(item, category) {
 
       const payload = result?.structuredContent;
       if (payload?.state) {
-        renderState(payload.state);
+        renderState(payload.state, { force: true });
       }
       if (payload && payload.ok === false && payload.error) {
         showToast(payload.error, false);
       }
-    } catch (err) {
-      showToast(`操作失败：${err?.message || "未知错误"}`, false);
-      await refreshList(selectedScope, true, false);
-    } finally {
-      toggleBtn.disabled = false;
     }
+  } catch (err) {
+    showToast(`操作失败：${err?.message || "未知错误"}`, false);
+    await refreshList(selectedScope, false, false, false);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function attachDelegatedListEvents(container) {
+  container.addEventListener("click", (e) => {
+    const btn = e.target instanceof Element ? e.target.closest("button[data-action]") : null;
+    if (!btn || btn.disabled) return;
+    void handleRowAction(btn);
   });
-
-  row.appendChild(main);
-  row.appendChild(toggleBtn);
-  return row;
 }
 
-function renderList(container, items, category, emptyText) {
-  container.replaceChildren();
-  if (!items || items.length === 0) {
-    if (emptyText) {
-      const empty = document.createElement("div");
-      empty.className = "empty-hint";
-      empty.textContent = emptyText;
-      container.appendChild(empty);
-    }
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  for (const item of items) {
-    frag.appendChild(createItemRow(item, category));
-  }
-  container.appendChild(frag);
-}
-
-function renderState(state) {
-  if (!state) return;
-  currentState = state;
-  liveStateRendered = true;
-  if (typeof state.activeProjectId === "string") {
-    lastActiveProjectId = state.activeProjectId;
-  }
-
-  renderScopeOptions(state);
-  updateSummaryText(state.summary);
-
-  renderList(pluginsListEl, state.plugins, "plugin", "暂无插件，点击右上角「+ 添加」导入或新建");
-  renderList(skillsListEl, state.skills, "skill", "暂无独立 Skill，点击右上角「+ 添加」导入或新建");
-
-  const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
-  mcpsSectionEl.classList.toggle("hidden", !hasMcps);
-  if (hasMcps) renderList(mcpsListEl, state.mcps, "mcp", "");
-
-  revealShell();
-}
+attachDelegatedListEvents(pluginsListEl);
+attachDelegatedListEvents(skillsListEl);
+attachDelegatedListEvents(mcpsListEl);
 
 async function refreshList(scope = selectedScope, refreshRoots = false, isMount = false, showSpinner = true) {
-  if (isLoading) return;
+  if (isLoading || !isAppConnected) return;
   setRefreshing(true, showSpinner);
   try {
     const result = await app.callServerTool({
@@ -296,10 +483,10 @@ async function refreshList(scope = selectedScope, refreshRoots = false, isMount 
       },
     });
     if (result?.structuredContent?.state) {
+      liveStateConfirmed = true;
       renderState(result.structuredContent.state);
     }
   } catch (err) {
-    revealShell();
     showToast(`刷新失败：${err?.message || "请重试"}`, false);
   } finally {
     setRefreshing(false, showSpinner);
@@ -307,18 +494,18 @@ async function refreshList(scope = selectedScope, refreshRoots = false, isMount 
 }
 
 /**
- * 毫秒级静默跟随当前项目：无论在新建对话里切换项目工作区下拉框，还是点击不同项目会话，
- * 一旦活动项目变更，立即丝滑切到对应项目列表（无黑屏、无散装加载闪烁）。
+ * 毫秒级静默跟随当前项目（绝不阻塞 roots/list，零闪烁）：
+ * 无论在新建对话里切换项目工作区，还是点击不同项目会话，立即丝滑切到对应项目列表。
  */
 async function syncActiveProjectSilently() {
-  if (isLoading || isSyncingSilent || document.hidden) return;
+  if (isLoading || isSyncingSilent || !isAppConnected || document.hidden) return;
   isSyncingSilent = true;
   try {
     const probe = await app.callServerTool({
       name: "list_items",
       arguments: {
         scope: selectedScope,
-        refreshRoots: true,
+        refreshRoots: false,
         isMount: false,
         panelToken: capturedPanelToken,
         panelSig: capturedPanelSig,
@@ -344,7 +531,7 @@ async function syncActiveProjectSilently() {
       if (switched?.structuredContent?.state) {
         renderState(switched.structuredContent.state);
       }
-    } else if (!liveStateRendered) {
+    } else {
       renderState(nextState);
     }
   } catch {
@@ -354,7 +541,7 @@ async function syncActiveProjectSilently() {
   }
 }
 
-// -------------------- 手动添加插件 & 手动添加独立 Skill 交互 --------------------
+// -------------------- 手动添加插件 & 手动添加独立 Skill & 打包为插件交互 --------------------
 
 function toggleDrawer(drawerEl, triggerBtn, openLabel, forceClose = false) {
   const willOpen = forceClose ? false : drawerEl.classList.contains("hidden");
@@ -404,7 +591,7 @@ function setupAddPluginControls() {
     try {
       const res = await app.callServerTool({
         name: "pick_local_path",
-        arguments: { kind: "directory", title: "选择插件文件夹（或包含 SKILL.md 的文件夹）" },
+        arguments: { kind: "directory", title: "选择插件文件夹（或包含多个 SKILL.md 的文件夹）" },
       });
       const payload = res?.structuredContent;
       if (payload?.ok && !payload.cancelled && payload.path) {
@@ -443,7 +630,7 @@ function setupAddPluginControls() {
 
       const res = await app.callServerTool({ name: "add_plugin", arguments: args });
       const payload = res?.structuredContent;
-      if (payload?.state) renderState(payload.state);
+      if (payload?.state) renderState(payload.state, { force: true });
       if (payload?.ok) {
         pathInput.value = "";
         importNameInput.value = "";
@@ -494,6 +681,7 @@ function setupAddSkillControls() {
   modeCreateBtn.addEventListener("click", () => switchMode("create"));
 
   toggleAddSkillBtn.addEventListener("click", () => {
+    toggleDrawer(packSkillsDrawerEl, togglePackSkillsBtn, "打包为插件", true);
     toggleDrawer(addSkillDrawerEl, toggleAddSkillBtn, "+ 添加");
   });
 
@@ -550,7 +738,7 @@ function setupAddSkillControls() {
 
       const res = await app.callServerTool({ name: "add_skill", arguments: args });
       const payload = res?.structuredContent;
-      if (payload?.state) renderState(payload.state);
+      if (payload?.state) renderState(payload.state, { force: true });
       if (payload?.ok) {
         pathInput.value = "";
         importNameInput.value = "";
@@ -570,6 +758,61 @@ function setupAddSkillControls() {
   });
 }
 
+function setupPackSkillsControls() {
+  const nameInput = document.getElementById("pack-plugin-name");
+  const enableCheck = document.getElementById("pack-enable-now");
+  const cancelBtn = document.getElementById("pack-cancel-btn");
+  const submitBtn = document.getElementById("pack-submit-btn");
+
+  togglePackSkillsBtn.addEventListener("click", () => {
+    toggleDrawer(addSkillDrawerEl, toggleAddSkillBtn, "+ 添加", true);
+    const willOpen = packSkillsDrawerEl.classList.contains("hidden");
+    toggleDrawer(packSkillsDrawerEl, togglePackSkillsBtn, "打包为插件");
+    if (willOpen) {
+      populatePackSkillsChecklist();
+    }
+  });
+
+  cancelBtn.addEventListener("click", () => {
+    toggleDrawer(packSkillsDrawerEl, togglePackSkillsBtn, "打包为插件", true);
+  });
+
+  submitBtn.addEventListener("click", async () => {
+    const checked = [...packSkillsChecklistEl.querySelectorAll('input[type="checkbox"]:checked')].map(
+      (el) => el.value
+    );
+    if (checked.length === 0) {
+      showToast("请至少勾选 1 个独立 Skill 进行打包", false);
+      return;
+    }
+    submitBtn.disabled = true;
+    try {
+      const res = await app.callServerTool({
+        name: "pack_skills_to_plugin",
+        arguments: {
+          pluginName: nameInput.value.trim(),
+          skillNames: checked,
+          enableNow: enableCheck.checked,
+          scope: selectedScope,
+        },
+      });
+      const payload = res?.structuredContent;
+      if (payload?.state) renderState(payload.state, { force: true });
+      if (payload?.ok) {
+        nameInput.value = "";
+        toggleDrawer(packSkillsDrawerEl, togglePackSkillsBtn, "打包为插件", true);
+        showToast(payload.message || "已成功打包整合为插件", true);
+      } else {
+        showToast(payload?.error || "打包插件失败", false);
+      }
+    } catch (err) {
+      showToast(`打包插件失败：${err?.message || "未知错误"}`, false);
+    } finally {
+      submitBtn.disabled = false;
+    }
+  });
+}
+
 // -------------------- 顶栏与生命周期绑定 --------------------
 
 refreshBtn.addEventListener("click", () => {
@@ -582,7 +825,7 @@ scopeSelectEl.addEventListener("change", () => {
 });
 
 disableAllBtn.addEventListener("click", async () => {
-  if (disableAllBtn.disabled) return;
+  if (disableAllBtn.disabled || !isAppConnected) return;
   disableAllBtn.disabled = true;
   try {
     const result = await app.callServerTool({
@@ -590,7 +833,7 @@ disableAllBtn.addEventListener("click", async () => {
       arguments: { scope: selectedScope },
     });
     const payload = result?.structuredContent;
-    if (payload?.state) renderState(payload.state);
+    if (payload?.state) renderState(payload.state, { force: true });
     if (payload?.ok === false && payload?.error) {
       showToast(payload.error, false);
     } else {
@@ -598,33 +841,44 @@ disableAllBtn.addEventListener("click", async () => {
     }
   } catch (err) {
     showToast(`操作失败：${err?.message || "未知错误"}`, false);
-    await refreshList(selectedScope, true, false, false);
+    await refreshList(selectedScope, false, false, false);
   }
 });
 
 setupAddPluginControls();
 setupAddSkillControls();
+setupPackSkillsControls();
+
+// 零延迟水合：服务端 resources/read 已在首帧直接输出完整 DOM + window.__QT_SSR_STATE__
+if (window.__QT_SSR_STATE__ && typeof window.__QT_SSR_STATE__ === "object") {
+  const ssrState = window.__QT_SSR_STATE__;
+  currentState = ssrState;
+  selectedScope = ssrState.selectedScope || "global";
+  lastActiveProjectId = typeof ssrState.activeProjectId === "string" ? ssrState.activeProjectId : "global";
+  lastRenderedFingerprint = stateFingerprint(ssrState);
+  scopeSelectEl.value = selectedScope;
+}
 
 document.addEventListener("visibilitychange", () => {
-  if (!document.hidden && liveStateRendered) {
+  if (!document.hidden && isAppConnected) {
     void syncActiveProjectSilently();
   }
 });
 
 window.addEventListener("focus", () => {
-  if (liveStateRendered) {
+  if (isAppConnected) {
     void syncActiveProjectSilently();
   }
 });
 
 setInterval(() => {
-  if (!document.hidden && liveStateRendered) {
+  if (!document.hidden && isAppConnected) {
     void syncActiveProjectSilently();
   }
 }, 800);
 
 app.ontoolinput = () => {
-  // 保持静默，不弹出闪烁占位文字
+  // 保持静默，绝不覆盖首帧 SSR 画面
 };
 
 app.ontoolresult = (result) => {
@@ -636,8 +890,8 @@ app.ontoolresult = (result) => {
   }
   capturedPanelSig = computePanelSig(sc);
 
-  // 关键防闪烁保护：仅当该结果是刚刚（1.2秒内）由 v1.6+ 实时生成时才直接渲染；
-  // 若是宿主切换会话时回放的历史旧快照（例如旧版散装 Skill 快照），绝不渲染，交由紧随其后的 10ms 实时查询直接呈现！
+  // 防闪烁保护：仅当该结果是刚刚（1.2秒内）由 v1.7+ 实时生成时才直接更新；
+  // 历史旧快照绝不渲染，首帧继续无损保留 SSR 实时画面，再静默核对一次即可
   const st = sc.state;
   const isFreshLiveResult =
     st &&
@@ -645,7 +899,8 @@ app.ontoolresult = (result) => {
     typeof st.generatedAtMs === "number" &&
     Math.abs(Date.now() - st.generatedAtMs) < 1200;
 
-  if (isFreshLiveResult && !liveStateRendered) {
+  if (isFreshLiveResult) {
+    liveStateConfirmed = true;
     renderState(st);
   }
 };
@@ -655,24 +910,18 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 async function init() {
-  // 兜底显示保护，确保任何异常下界面不会隐藏超过 260ms
-  const safetyReveal = setTimeout(revealShell, 260);
-
   await app.connect();
+  isAppConnected = true;
   applyTheme(app.getHostContext());
 
-  // 留 16ms 让宿主同步回放完 ontoolresult（以便捕获 panelToken / panelSig），随后立即拉取毫秒级实时状态
-  setTimeout(async () => {
-    if (!liveStateRendered) {
-      await refreshList("", true, true, false);
+  // 立即做一次非阻塞实时校验（2~3ms）：若宿主通过 panelToken 指向某个特定项目标签页，无缝差量更新
+  setTimeout(() => {
+    if (!liveStateConfirmed) {
+      void refreshList("", false, true, false);
     }
-    clearTimeout(safetyReveal);
-    revealShell();
-  }, 16);
+  }, 8);
 }
 
 init().catch((err) => {
-  revealShell();
-  summaryEl.textContent = "初始化失败";
   showToast(err?.message || "无法连接宿主", false);
 });

@@ -55,14 +55,16 @@ function checkStaticPluginStructure() {
   assert.ok(html.length > 500 && Buffer.byteLength(html, "utf8") < 10 * 1024 * 1024);
   assert.ok(!/<script[^>]+src=/i.test(html), "HTML 不得引用外部脚本");
   assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(html), "HTML 不得引用外部样式表");
-  assert.ok(html.includes("独立 Skill") && html.includes("确认添加"), "HTML 应包含插件与独立 Skill 双分区及手动添加入口");
+  assert.ok(html.includes("独立 Skill") && html.includes("确认添加") && html.includes("打包为插件"), "HTML 应包含插件与独立 Skill 双分区、手动添加及一键打包入口");
+  assert.ok(!html.includes("is-booting"), "HTML 不应再使用 opacity:0 黑屏遮罩");
   console.log("[PASS] 静态插件结构与零依赖校验通过");
 }
 
-function createMcpClient(serverPath, args, env) {
+function createMcpClient(serverPath, args, env, cwd) {
   const proc = spawn(process.execPath, [serverPath, ...args], {
     stdio: ["pipe", "pipe", "pipe"],
     env,
+    cwd,
     windowsHide: true,
   });
 
@@ -92,21 +94,57 @@ function createMcpClient(serverPath, args, env) {
     proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   };
 
-  const close = () => {
-    proc.stdin.end();
-    proc.kill();
-  };
+  const close = () =>
+    new Promise((resolve) => {
+      if (proc.exitCode !== null) {
+        resolve();
+        return;
+      }
+      proc.once("exit", () => resolve());
+      proc.stdin.end();
+      proc.kill();
+    });
 
   return { request, notify, close };
 }
 
 async function checkRuntimeProtocolAndLosslessToggles() {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "qt-test-"));
+  const fakeHome = path.join(tmpDir, "home");
   const dataDir = path.join(tmpDir, "plugin-data");
   const projDir = path.join(tmpDir, "sample-project");
   const skillDir = path.join(projDir, ".agents", "skills", "demo-skill");
   const mcpFile = path.join(projDir, ".agents", "mcp_config.json");
   const importSkillFile = path.join(tmpDir, "imported-note.md");
+  const multiSkillPackDir = path.join(tmpDir, "multi-skill-pack");
+
+  // 准备隔离的测试插件库（避免污染真实用户目录）
+  const seedPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "seed-plugin");
+  fs.mkdirSync(path.join(seedPluginDir, "skills", "seed-s1"), { recursive: true });
+  fs.writeFileSync(
+    path.join(seedPluginDir, "plugin.json"),
+    JSON.stringify({ name: "seed-plugin", description: "seed", disabled: true }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(seedPluginDir, "skills", "seed-s1", "SKILL.md"),
+    "---\nname: seed-s1\ndescription: seed\n---\n# Seed\n",
+    "utf8"
+  );
+
+  // 准备嵌套多 Skill 文件夹用于测试递归自动打包导入
+  fs.mkdirSync(path.join(multiSkillPackDir, ".agents", "skills", "alpha-skill"), { recursive: true });
+  fs.writeFileSync(
+    path.join(multiSkillPackDir, ".agents", "skills", "alpha-skill", "SKILL.md"),
+    "---\nname: alpha-skill\ndescription: alpha\n---\n# Alpha\n",
+    "utf8"
+  );
+  fs.mkdirSync(path.join(multiSkillPackDir, "nested", "group", "beta-skill"), { recursive: true });
+  fs.writeFileSync(
+    path.join(multiSkillPackDir, "nested", "group", "beta-skill", "SKILL.md"),
+    "---\nname: beta-skill\ndescription: beta\n---\n# Beta\n",
+    "utf8"
+  );
 
   fs.mkdirSync(skillDir, { recursive: true });
   fs.writeFileSync(
@@ -136,7 +174,13 @@ async function checkRuntimeProtocolAndLosslessToggles() {
   const client = createMcpClient(
     path.join(PLUGIN_DIR, "bin", "server.mjs"),
     [`--data-dir=${dataDir}`],
-    { ...process.env, ANTIGRAVITY_WORKSPACE: projDir }
+    {
+      ...process.env,
+      USERPROFILE: fakeHome,
+      HOME: fakeHome,
+      ANTIGRAVITY_WORKSPACE: projDir,
+    },
+    projDir
   );
 
   try {
@@ -152,7 +196,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
 
     // 校验所有工具均为 app-only（零 token 占用）
     const { tools } = await client.request("tools/list");
-    assert.ok(tools.length >= 10);
+    assert.ok(tools.length >= 12);
     for (const t of tools) {
       assert.deepEqual(
         t._meta?.ui?.visibility,
@@ -167,21 +211,24 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const entrypoints = openTool._meta["com.google.antigravity/ui"]?.entrypoints || [];
     const types = entrypoints.map((e) => e.type).sort();
     assert.deepEqual(types, ["aux_pane", "global"], "必须仅注册 aux_pane 和 global 入口");
-    console.log("[PASS] MCP 协议、全部 10 个工具零 token 可见性及双入口校验通过");
+    console.log(`[PASS] MCP 协议、全部 ${tools.length} 个工具零 token 可见性及双入口校验通过`);
 
-    // 校验资源读取
+    // 校验资源读取与首帧 SSR 预渲染直出（零空骨架、零黑屏占位）
     const { resources } = await client.request("resources/list");
     assert.equal(resources.length, 1);
     assert.equal(resources[0].mimeType, "text/html;profile=mcp-app");
     const readRes = await client.request("resources/read", { uri: "ui://quick-toggle/app.html" });
+    const ssrHtml = readRes.contents[0].text;
     assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
-    assert.ok(readRes.contents[0].text.includes("已启用"));
-    console.log("[PASS] UI 资源 MIME 与内容校验通过");
+    assert.ok(ssrHtml.includes("已启用") && ssrHtml.includes("seed-plugin") && ssrHtml.includes("demo-skill"));
+    assert.ok(ssrHtml.includes("global-pill-btn"), "项目视图首帧 SSR 应直接渲染一键全局开启胶囊按钮");
+    assert.ok(!ssrHtml.includes("<!--QT_SSR_"), "SSR 渲染后不应残留未替换占位符");
+    console.log("[PASS] UI 资源 MIME 与首帧 SSR 预渲染校验通过");
 
     // 校验 open_panel 带有防闪烁版本号与唯一 panelToken
     const openRes = await client.request("tools/call", { name: "open_panel", arguments: {} });
     assert.ok(openRes.structuredContent.panelToken?.startsWith("pt-"), "open_panel 应生成唯一 panelToken");
-    assert.equal(openRes.structuredContent.stateVersion, 2);
+    assert.equal(openRes.structuredContent.stateVersion, 3);
 
     // 校验扫描结果（自动识别本机项目 + 默认选中当前项目 + 全机汇聚插件列表）
     const listRes = await client.request("tools/call", { name: "list_items", arguments: {} });
@@ -286,6 +333,66 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     );
     console.log("[PASS] 手动新建与本地导入独立 Skill 校验通过");
 
+    // 校验独立 Skill 一键全局开启 / 关闭（保持停留在项目视图）
+    const globOnSkill = await client.request("tools/call", {
+      name: "toggle_global_skill",
+      arguments: { dirName: "demo-skill", enabled: true, scope: currentProj.id },
+    });
+    assert.equal(globOnSkill.structuredContent.ok, true);
+    assert.equal(globOnSkill.structuredContent.state.selectedScope, currentProj.id);
+    assert.ok(
+      fs.existsSync(path.join(fakeHome, ".gemini", "config", "skills", "demo-skill", "SKILL.md")),
+      "一键全局开启独立 Skill 后应同步写入全局 skills 目录"
+    );
+    const globDemoSkill = globOnSkill.structuredContent.state.skills.find((s) => s.dirName === "demo-skill");
+    assert.equal(globDemoSkill.globalEnabled, true);
+
+    const globOffSkill = await client.request("tools/call", {
+      name: "toggle_global_skill",
+      arguments: { dirName: "demo-skill", enabled: false, scope: currentProj.id },
+    });
+    assert.equal(globOffSkill.structuredContent.ok, true);
+    assert.ok(
+      fs.existsSync(path.join(fakeHome, ".gemini", "config", "skills-disabled", "demo-skill", "SKILL.md")),
+      "关闭全局独立 Skill 后应无损移至全局 skills-disabled/"
+    );
+    console.log("[PASS] 独立 Skill 一键全局开启与无损关闭校验通过");
+
+    // 校验嵌套多 Skill 文件夹自动递归整合打包为单个插件
+    const importMultiRes = await client.request("tools/call", {
+      name: "add_plugin",
+      arguments: {
+        mode: "import",
+        sourcePath: multiSkillPackDir,
+        name: "nested-pack",
+        enableNow: true,
+        scope: currentProj.id,
+      },
+    });
+    assert.equal(importMultiRes.structuredContent.ok, true);
+    const nestedEntry = importMultiRes.structuredContent.state.plugins.find((p) => p.pluginName === "nested-pack");
+    assert.ok(nestedEntry && nestedEntry.skillCount === 2 && nestedEntry.enabled === true, "嵌套多 Skill 应自动打包为 1 个含 2 Skill 的插件");
+    console.log("[PASS] 嵌套多 Skill 文件夹递归自动打包为插件校验通过");
+
+    // 校验一键将多个散装独立 Skill 无损整合打包为标准插件
+    const packRes = await client.request("tools/call", {
+      name: "pack_skills_to_plugin",
+      arguments: {
+        pluginName: "bundled-loose",
+        skillNames: ["custom-created-skill", "imported-note"],
+        enableNow: true,
+        scope: currentProj.id,
+      },
+    });
+    assert.equal(packRes.structuredContent.ok, true);
+    const bundledEntry = packRes.structuredContent.state.plugins.find((p) => p.pluginName === "bundled-loose");
+    assert.ok(bundledEntry && bundledEntry.skillCount === 2 && bundledEntry.enabled === true, "散装独立 Skill 应打包为 1 个含 2 Skill 的插件");
+    assert.ok(
+      !fs.existsSync(path.join(projDir, ".agents", "skills", "custom-created-skill")),
+      "打包完成后原散装独立目录应已清理，不再重复刷屏"
+    );
+    console.log("[PASS] 散装独立 Skill 一键打包整合为插件校验通过");
+
     // 校验独立 MCP 无损关闭与重新开启（保留 API Key）
     const disMcp = await client.request("tools/call", {
       name: "toggle_mcp",
@@ -307,8 +414,8 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.equal(afterEnable.mcpServers["demo-mcp"].env.API_KEY, "sk-secret-preserve-me");
     console.log("[PASS] 独立 MCP 无损开关与密钥保留校验通过");
   } finally {
-    client.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    await client.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
   }
 }
 

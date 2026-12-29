@@ -23,7 +23,7 @@ const SELF_PLUGIN_NAME = "quick-toggle";
 const WS_PLUGIN_PREFIX = "ws-";
 const APP_URI = "ui://quick-toggle/app.html";
 const APP_MIME = "text/html;profile=mcp-app";
-const STATE_VERSION = 2;
+const STATE_VERSION = 3;
 
 function parseArgs(argv) {
   let dataDir = "";
@@ -52,8 +52,11 @@ let projectRegistry = new Map(); // proj:<id> -> { id, rawId, name, path, isCurr
 let projectByRawId = new Map(); // <rawId> -> proj:<id>
 let globalPluginRegistry = new Map(); // pluginName -> { ... }
 let globalSkillCatalog = new Map(); // dirNameLower -> { dirName, name, sourcePath, originScope, originLabel }
+let globalActiveSkillLowers = new Set(); // dirNameLower -> globally active standalone skills
 let skillRegistry = new Map(); // id -> { ... }
 let mcpRegistry = new Map(); // id -> { ... }
+let cachedSummariesDb = null;
+let cachedSummariesDbPath = "";
 
 // app_storage.json 与 annotations 增量状态追踪（用于毫秒级捕捉新建对话切换项目工作区）
 let appStorageCache = {
@@ -582,15 +585,46 @@ function detectExplicitWorkspaceRoots(callMeta = null) {
   return unique;
 }
 
-function queryConversationSummariesInfo(extraIds = []) {
-  const agyDir = path.join(os.homedir(), ".gemini", "antigravity");
-  const dbPath = path.join(agyDir, "conversation_summaries.db");
-  const byId = new Map();
-  if (!existsFile(dbPath)) return { byId, recentRows: [] };
-
-  let db = null;
+function getSummariesDb() {
+  const dbPath = path.join(os.homedir(), ".gemini", "antigravity", "conversation_summaries.db");
+  if (!existsFile(dbPath)) {
+    if (cachedSummariesDb) {
+      try {
+        cachedSummariesDb.close();
+      } catch {
+        // 忽略
+      }
+      cachedSummariesDb = null;
+      cachedSummariesDbPath = "";
+    }
+    return null;
+  }
+  if (cachedSummariesDb && cachedSummariesDbPath === dbPath) {
+    return cachedSummariesDb;
+  }
+  if (cachedSummariesDb) {
+    try {
+      cachedSummariesDb.close();
+    } catch {
+      // 忽略
+    }
+    cachedSummariesDb = null;
+  }
   try {
-    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+    cachedSummariesDb = new DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+    cachedSummariesDbPath = dbPath;
+    return cachedSummariesDb;
+  } catch {
+    cachedSummariesDb = null;
+    cachedSummariesDbPath = "";
+    return null;
+  }
+}
+
+function queryConversationSummariesInfo(extraIds = []) {
+  const byId = new Map();
+
+  const runQuery = (db) => {
     const recentRows = db
       .prepare(
         `SELECT conversation_id, project_id, workspace_uris, last_modified_time, parent_conversation_id, killed
@@ -616,17 +650,27 @@ function queryConversationSummariesInfo(extraIds = []) {
       const row = stmtById.get(cid);
       if (row) byId.set(String(row.conversation_id), row);
     }
-
     return { byId, recentRows };
+  };
+
+  let db = getSummariesDb();
+  if (!db) return { byId, recentRows: [] };
+  try {
+    return runQuery(db);
   } catch {
-    return { byId, recentRows: [] };
-  } finally {
-    if (db) {
-      try {
-        db.close();
-      } catch {
-        // 忽略
-      }
+    try {
+      db.close();
+    } catch {
+      // 忽略
+    }
+    cachedSummariesDb = null;
+    cachedSummariesDbPath = "";
+    db = getSummariesDb();
+    if (!db) return { byId, recentRows: [] };
+    try {
+      return runQuery(db);
+    } catch {
+      return { byId, recentRows: [] };
     }
   }
 }
@@ -1009,6 +1053,39 @@ function buildPluginBadgeLabel(skillCount, mcpCount, isBuiltin, isProjectOrigin 
   return isBuiltin ? "内置插件" : "插件";
 }
 
+function collectSkillDirsRecursive(rootDir, maxDepth = 4) {
+  const found = [];
+  const seen = new Set();
+
+  const walk = (dir, depth) => {
+    if (depth > maxDepth || !existsDir(dir)) return;
+    if (existsFile(path.join(dir, "SKILL.md"))) {
+      const k = pathKey(dir);
+      if (!seen.has(k)) {
+        seen.add(k);
+        found.push(dir);
+      }
+      return;
+    }
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (!ent.isDirectory()) continue;
+      if (ent.name === "node_modules" || ent.name === ".git" || ent.name === "dist" || ent.name === "build") continue;
+      // 允许深入 .agents / .claude 等常见技能包隐藏目录，跳过其他无关隐藏目录
+      if (ent.name.startsWith(".") && ![".agents", ".claude", ".gemini", ".cursor"].includes(ent.name)) continue;
+      walk(path.join(dir, ent.name), depth + 1);
+    }
+  };
+
+  walk(rootDir, 0);
+  return found;
+}
+
 function countPluginContents(pluginDir) {
   let skillCount = 0;
   const pSkillsDir = path.join(pluginDir, "skills");
@@ -1020,6 +1097,8 @@ function countPluginContents(pluginDir) {
     } catch {
       // 忽略
     }
+  } else {
+    skillCount = collectSkillDirsRecursive(pluginDir, 3).length;
   }
   let mcpCount = 0;
   const cfg = readMcpConfigFile(path.join(pluginDir, "mcp_config.json"));
@@ -1074,10 +1153,19 @@ function scanUnifiedPluginCatalog(projects = []) {
       if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
       const fullPath = path.join(dirPath, ent.name);
       const manifestPath = path.join(fullPath, "plugin.json");
-      if (!existsFile(manifestPath)) continue;
+      let manifest = {};
+      if (existsFile(manifestPath)) {
+        try {
+          manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8")) || {};
+        } catch {
+          continue;
+        }
+      } else {
+        const probe = countPluginContents(fullPath);
+        if (probe.skillCount === 0 && probe.mcpCount === 0) continue;
+      }
 
       try {
-        const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
         const name = (manifest.name && String(manifest.name).trim()) || ent.name;
         if (name === SELF_PLUGIN_NAME || seen.has(name)) continue;
         seen.add(name);
@@ -1098,6 +1186,7 @@ function scanUnifiedPluginCatalog(projects = []) {
           isGlobalInstalled: true,
           isBuiltin,
           enabled,
+          globalEnabled: enabled,
           skillCount,
           mcpCount,
           source: "plugin",
@@ -1154,6 +1243,7 @@ function scanUnifiedPluginCatalog(projects = []) {
             isGlobalInstalled: false,
             isBuiltin: false,
             enabled: false, // 仅存在于项目目录时，全局默认视为未开启
+            globalEnabled: false,
             skillCount,
             mcpCount,
             source: "plugin",
@@ -1239,6 +1329,7 @@ function buildPluginsForProject(project, globalPlugins) {
     name: gp.name,
     pluginName: gp.name,
     enabled: activeNames.has(gp.name),
+    globalEnabled: Boolean(gp.enabled),
     skillCount: gp.skillCount,
     mcpCount: gp.mcpCount,
     source: "project",
@@ -1252,6 +1343,7 @@ function buildPluginsForProject(project, globalPlugins) {
       name: extra.name,
       pluginName: extra.name,
       enabled: extra.enabled,
+      globalEnabled: false,
       skillCount: extra.skillCount,
       mcpCount: extra.mcpCount,
       source: "project",
@@ -1267,6 +1359,7 @@ function buildPluginsForProject(project, globalPlugins) {
 
 function scanUnifiedStandaloneSkillCatalog(projects = []) {
   globalSkillCatalog = new Map();
+  globalActiveSkillLowers = new Set();
   const home = os.homedir();
 
   const collectFrom = (dirPath, originScope, originLabel, globalEnabled = false) => {
@@ -1285,6 +1378,9 @@ function scanUnifiedStandaloneSkillCatalog(projects = []) {
       if (!isDir) continue;
 
       const key = ent.name.toLowerCase();
+      if (globalEnabled) {
+        globalActiveSkillLowers.add(key);
+      }
       if (globalSkillCatalog.has(key)) continue;
 
       globalSkillCatalog.set(key, {
@@ -1348,11 +1444,13 @@ function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs, se
 
       results.push({
         id,
+        dirName: ent.name,
         name: displayName,
         source: scope,
         sourceLabel: scopeLabel,
         kind: "standalone",
         enabled,
+        globalEnabled: globalActiveSkillLowers.has(dedupeKey),
       });
     }
   };
@@ -1411,11 +1509,13 @@ function scanStandaloneSkillsForScope(targetProject) {
       });
       list.push({
         id,
+        dirName: cat.dirName,
         name: cat.name,
         source: "global",
         sourceLabel: `来自 ${cat.originLabel}`,
         kind: "standalone",
         enabled: false,
+        globalEnabled: globalActiveSkillLowers.has(key),
       });
     }
   } else {
@@ -1450,11 +1550,13 @@ function scanStandaloneSkillsForScope(targetProject) {
       });
       list.push({
         id,
+        dirName: cat.dirName,
         name: cat.name,
         source: "project",
         sourceLabel: cat.originScope === "global" ? "全局库" : `来自 ${cat.originLabel}`,
         kind: "standalone",
         enabled: false,
+        globalEnabled: globalActiveSkillLowers.has(key),
       });
     }
   }
@@ -1517,8 +1619,9 @@ async function scanAll({
   panelSig = "",
   isMount = false,
 } = {}) {
+  // 绝不阻塞等待 roots/list（避免每次切换面板空等 120ms 超时），后台静默刷新即可
   if (refreshRoots) {
-    await refreshClientRootsFast();
+    void refreshClientRootsFast();
   }
 
   skillRegistry = new Map();
@@ -1716,9 +1819,10 @@ async function handleToggleMcp(id, enabled, scope) {
   }
 }
 
-async function handleToggleGlobalPlugin(pluginName, enabled) {
+async function handleToggleGlobalPlugin(pluginName, enabled, returnScope = "global") {
+  const finalScope = returnScope || "global";
   if (!pluginName || pluginName === SELF_PLUGIN_NAME) {
-    return { ok: false, error: "不支持切换此插件。", state: await scanAll({ scope: "global" }) };
+    return { ok: false, error: "不支持切换此插件。", state: await scanAll({ scope: finalScope }) };
   }
 
   if (globalPluginRegistry.size === 0) {
@@ -1731,7 +1835,7 @@ async function handleToggleGlobalPlugin(pluginName, enabled) {
     return {
       ok: false,
       error: `内置插件（${pluginName}）请在左侧「插件」管理页开关，状态会自动同步。`,
-      state: await scanAll({ scope: "global" }),
+      state: await scanAll({ scope: finalScope }),
     };
   }
 
@@ -1745,7 +1849,7 @@ async function handleToggleGlobalPlugin(pluginName, enabled) {
         return {
           ok: false,
           error: `同步插件到全局目录失败：${err.message}`,
-          state: await scanAll({ scope: "global" }),
+          state: await scanAll({ scope: finalScope }),
         };
       }
     }
@@ -1753,7 +1857,7 @@ async function handleToggleGlobalPlugin(pluginName, enabled) {
 
   const subcmd = enabled ? "enable" : "disable";
   const res = await runAgy(["plugin", subcmd, pluginName], 10000);
-  const state = await scanAll({ scope: "global" });
+  const state = await scanAll({ scope: finalScope });
 
   if (!res.ok) {
     if (res.code === "ENOENT") {
@@ -1763,6 +1867,69 @@ async function handleToggleGlobalPlugin(pluginName, enabled) {
     return { ok: false, error: `切换插件失败${detail ? `：${detail}` : ""}`, state };
   }
   return { ok: true, state };
+}
+
+async function handleToggleGlobalSkill({ id = "", dirName = "", enabled = true, scope = "global" } = {}) {
+  const finalScope = scope || "global";
+  const projs = discoverAntigravityProjects();
+  scanUnifiedStandaloneSkillCatalog(projs);
+
+  let resolvedDirName = String(dirName || "").trim();
+  if (!resolvedDirName && id) {
+    const reg = skillRegistry.get(id);
+    if (reg?.dirName) resolvedDirName = reg.dirName;
+  }
+  if (!resolvedDirName) {
+    return { ok: false, error: "未找到该独立 Skill，请先刷新列表。", state: await scanAll({ scope: finalScope }) };
+  }
+
+  const home = os.homedir();
+  const geminiActive = path.join(home, ".gemini", "config", "skills", resolvedDirName);
+  const geminiDisabled = path.join(home, ".gemini", "config", "skills-disabled", resolvedDirName);
+  const agentsActive = path.join(home, ".agents", "skills", resolvedDirName);
+  const agentsDisabled = path.join(home, ".agents", "skills-disabled", resolvedDirName);
+  const agentsDisabledDot = path.join(home, ".agents", "skills.disabled", resolvedDirName);
+
+  try {
+    if (enabled) {
+      if (existsDir(geminiActive) || existsDir(agentsActive)) {
+        return { ok: true, state: await scanAll({ scope: finalScope }) };
+      }
+      if (existsDir(geminiDisabled)) {
+        moveDirectoryLossless(geminiDisabled, geminiActive);
+      } else if (existsDir(agentsDisabled)) {
+        moveDirectoryLossless(agentsDisabled, agentsActive);
+      } else if (existsDir(agentsDisabledDot)) {
+        moveDirectoryLossless(agentsDisabledDot, agentsActive);
+      } else {
+        const cat = globalSkillCatalog.get(resolvedDirName.toLowerCase());
+        if (!cat || !existsDir(cat.sourcePath)) {
+          return {
+            ok: false,
+            error: `未找到独立 Skill「${resolvedDirName}」的源目录。`,
+            state: await scanAll({ scope: finalScope }),
+          };
+        }
+        copyDirClean(cat.sourcePath, geminiActive);
+      }
+    } else {
+      if (existsDir(geminiActive)) {
+        if (existsDir(geminiDisabled)) {
+          fs.rmSync(geminiDisabled, { recursive: true, force: true });
+        }
+        moveDirectoryLossless(geminiActive, geminiDisabled);
+      }
+      if (existsDir(agentsActive)) {
+        if (existsDir(agentsDisabled)) {
+          fs.rmSync(agentsDisabled, { recursive: true, force: true });
+        }
+        moveDirectoryLossless(agentsActive, agentsDisabled);
+      }
+    }
+    return { ok: true, state: await scanAll({ scope: finalScope }) };
+  } catch (err) {
+    return { ok: false, error: `全局切换独立 Skill 失败：${err.message}`, state: await scanAll({ scope: finalScope }) };
+  }
 }
 
 async function handleDisableAllGlobalPlugins() {
@@ -2069,10 +2236,26 @@ async function handleAddPlugin(args = {}) {
       let packedCount = 0;
 
       try {
-        if (existsFile(path.join(srcPath, "SKILL.md"))) {
-          const singleSkillDir = path.join(tmpBuildDir, "skills", toSafeDirName(path.basename(srcPath)));
-          copyDirClean(srcPath, singleSkillDir);
-          packedCount++;
+        const usedSkillNames = new Set();
+        const allocSkillDirName = (base) => {
+          const safe = toSafeDirName(base);
+          let cand = safe;
+          let idx = 2;
+          while (usedSkillNames.has(cand.toLowerCase())) {
+            cand = `${safe}-${idx++}`;
+          }
+          usedSkillNames.add(cand.toLowerCase());
+          return cand;
+        };
+
+        // 递归收集目录内所有包含 SKILL.md 的技能目录（支持 skills/、.agents/skills/、.claude/skills/ 及多级嵌套分类目录）
+        const recursiveSkillDirs = collectSkillDirsRecursive(srcPath, 4);
+        if (recursiveSkillDirs.length > 0) {
+          for (const sSrc of recursiveSkillDirs) {
+            const targetSubName = allocSkillDirName(path.basename(sSrc));
+            copyDirClean(sSrc, path.join(tmpBuildDir, "skills", targetSubName));
+            packedCount++;
+          }
         } else if (existsDir(path.join(srcPath, "skills"))) {
           copyDirClean(path.join(srcPath, "skills"), path.join(tmpBuildDir, "skills"));
           packedCount++;
@@ -2081,16 +2264,13 @@ async function handleAddPlugin(args = {}) {
           for (const ch of children) {
             if (ch.name.startsWith(".")) continue;
             const chFull = path.join(srcPath, ch.name);
-            if (ch.isDirectory() && existsFile(path.join(chFull, "SKILL.md"))) {
-              copyDirClean(chFull, path.join(tmpBuildDir, "skills", toSafeDirName(ch.name)));
-              packedCount++;
-            } else if (
+            if (
               ch.isFile() &&
               ch.name.toLowerCase().endsWith(".md") &&
               !["readme.md", "license.md", "changelog.md"].includes(ch.name.toLowerCase())
             ) {
               const stem = path.basename(ch.name, path.extname(ch.name));
-              const sDir = path.join(tmpBuildDir, "skills", toSafeDirName(stem));
+              const sDir = path.join(tmpBuildDir, "skills", allocSkillDirName(stem));
               fs.mkdirSync(sDir, { recursive: true });
               const rawMd = fs.readFileSync(chFull, "utf8");
               fs.writeFileSync(path.join(sDir, "SKILL.md"), ensureSkillMarkdown(rawMd, stem), "utf8");
@@ -2338,6 +2518,235 @@ async function handleAddSkill(args = {}) {
   };
 }
 
+async function handlePackSkillsToPlugin(args = {}) {
+  const scope = typeof args.scope === "string" && args.scope ? args.scope : "global";
+  const enableNow = args.enableNow !== false;
+  const isProjectScope = scope !== "global";
+  const rawPluginName = String(args.pluginName || "").trim();
+  const skillNames = Array.isArray(args.skillNames)
+    ? args.skillNames.map((s) => String(s || "").trim()).filter(Boolean)
+    : [];
+
+  if (!rawPluginName) {
+    return { ok: false, error: "请填写打包后的插件名称。", state: await scanAll({ scope }) };
+  }
+  if (skillNames.length === 0) {
+    return { ok: false, error: "请至少勾选 1 个独立 Skill。", state: await scanAll({ scope }) };
+  }
+
+  const pluginSlug = toKebabSlug(rawPluginName, "skill-pack");
+  if (pluginSlug === SELF_PLUGIN_NAME) {
+    return { ok: false, error: "插件名称不可使用 quick-toggle。", state: await scanAll({ scope }) };
+  }
+
+  const projs = discoverAntigravityProjects();
+  scanUnifiedPluginCatalog(projs);
+  scanUnifiedStandaloneSkillCatalog(projs);
+
+  const globalPluginsRoot = path.join(os.homedir(), ".gemini", "config", "plugins");
+  fs.mkdirSync(globalPluginsRoot, { recursive: true });
+  const destPluginDir = path.join(globalPluginsRoot, pluginSlug);
+  if (existsDir(destPluginDir)) {
+    return {
+      ok: false,
+      error: `已存在同名插件「${pluginSlug}」，请更换一个插件名称。`,
+      state: await scanAll({ scope }),
+    };
+  }
+
+  const tmpDir = `${destPluginDir}.tmp.${process.pid}.${Date.now()}`;
+  fs.mkdirSync(path.join(tmpDir, "skills"), { recursive: true });
+
+  const home = os.homedir();
+  const candidateRoots = [
+    path.join(home, ".gemini", "config", "skills"),
+    path.join(home, ".gemini", "config", "skills-disabled"),
+    path.join(home, ".agents", "skills"),
+    path.join(home, ".agents", "skills-disabled"),
+    path.join(home, ".agents", "skills.disabled"),
+    ...projs.flatMap((p) => [
+      path.join(p.path, ".agents", "skills"),
+      path.join(p.path, ".agents", "skills-disabled"),
+    ]),
+  ];
+
+  const packedDirs = [];
+  const sourceDirsToClean = [];
+
+  try {
+    for (const rawKey of skillNames) {
+      const cat = globalSkillCatalog.get(rawKey.toLowerCase());
+      const dirName = cat ? cat.dirName : rawKey;
+      let srcDir = cat && existsDir(cat.sourcePath) ? cat.sourcePath : "";
+      if (!srcDir) {
+        for (const root of candidateRoots) {
+          const cand = path.join(root, dirName);
+          if (existsDir(cand)) {
+            srcDir = cand;
+            break;
+          }
+        }
+      }
+      if (!srcDir) continue;
+
+      const destSub = path.join(tmpDir, "skills", toSafeDirName(dirName));
+      copyDirClean(srcDir, destSub);
+      packedDirs.push({ dirName, destSub });
+
+      // 收集本机各独立目录中的同名散装副本，待插件落盘校验后再清理，确保全程无损
+      for (const root of candidateRoots) {
+        const cand = path.join(root, dirName);
+        if (existsDir(cand)) {
+          sourceDirsToClean.push(cand);
+        }
+      }
+    }
+
+    if (packedDirs.length === 0) {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+      return { ok: false, error: "未找到可打包的独立 Skill 目录。", state: await scanAll({ scope }) };
+    }
+
+    const manifest = {
+      name: pluginSlug,
+      displayName: rawPluginName,
+      version: "1.0.0",
+      description: `由快捷开关一键打包整合的 ${packedDirs.length} 个 Skill 插件。`,
+      disabled: isProjectScope || !enableNow,
+    };
+    writeJsonAtomic(path.join(tmpDir, "plugin.json"), manifest);
+    fs.renameSync(tmpDir, destPluginDir);
+
+    // 确认打包插件已落盘且子目录完整后，再清理原散装独立目录，避免在独立 Skill 列表重复出现
+    if (existsFile(path.join(destPluginDir, "plugin.json"))) {
+      for (const oldDir of sourceDirsToClean) {
+        try {
+          if (existsDir(oldDir)) fs.rmSync(oldDir, { recursive: true, force: true });
+        } catch {
+          // 忽略单个锁定目录
+        }
+      }
+    }
+  } catch (err) {
+    if (fs.existsSync(tmpDir)) fs.rmSync(tmpDir, { recursive: true, force: true });
+    return { ok: false, error: `打包整合插件失败：${err.message}`, state: await scanAll({ scope }) };
+  }
+
+  if (isProjectScope) {
+    await runAgy(["plugin", "disable", pluginSlug], 8000);
+    scanUnifiedPluginCatalog(projs);
+    if (enableNow) {
+      await handleToggleProjectPlugin(scope, pluginSlug, true);
+    }
+  } else {
+    await runAgy(["plugin", enableNow ? "enable" : "disable", pluginSlug], 8000);
+  }
+
+  return {
+    ok: true,
+    message: `已将 ${packedDirs.length} 个独立 Skill 整合为插件「${pluginSlug}」`,
+    state: await scanAll({ scope }),
+  };
+}
+
+// -------------------- 服务端首帧预渲染（SSR）：0ms 直出真实画面，零黑屏闪烁 --------------------
+
+function escapeHtml(raw) {
+  return String(raw ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function renderSsrSummaryText(summary) {
+  const pCount = Math.max(0, summary?.enabledPlugins ?? 0);
+  const sCount = Math.max(0, summary?.enabledSkills ?? 0);
+  const mCount = Math.max(0, summary?.enabledMcps ?? 0);
+  const mTotal = Math.max(0, summary?.totalMcps ?? 0);
+  return mTotal === 0
+    ? `已启用：${pCount} 插件 · ${sCount} 独立 Skill`
+    : `已启用：${pCount} 插件 · ${sCount} Skill · ${mCount} MCP`;
+}
+
+function renderSsrScopeOptions(state) {
+  const selected = state.selectedScope || "global";
+  const opts = [
+    `<option value="global"${selected === "global" ? " selected" : ""}>全局（普通对话默认）</option>`,
+  ];
+  for (const proj of state.projects || []) {
+    const suffixes = [];
+    if (proj.isCurrent) suffixes.push("当前");
+    if (proj.enabledCount > 0) suffixes.push(`已开 ${proj.enabledCount}`);
+    const label =
+      suffixes.length > 0 ? `项目：${proj.name}（${suffixes.join(" · ")}）` : `项目：${proj.name}`;
+    opts.push(
+      `<option value="${escapeHtml(proj.id)}"${selected === proj.id ? " selected" : ""}>${escapeHtml(label)}</option>`
+    );
+  }
+  return opts.join("");
+}
+
+function renderSsrItemRows(items, category, selectedScope, emptyText) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return emptyText ? `<div class="empty-hint">${escapeHtml(emptyText)}</div>` : "";
+  }
+  const isGlobalScope = selectedScope === "global";
+  return items
+    .map((item) => {
+      const isGlobalOn = Boolean(item.globalEnabled);
+      const effOn = Boolean(item.enabled) || (!isGlobalScope && isGlobalOn);
+      const rowCls = effOn ? "item-row" : "item-row is-disabled";
+      const safeId = escapeHtml(item.id || "");
+      const safeName = escapeHtml(item.name || "");
+      const safeSource = escapeHtml(item.source || "plugin");
+      const safeLabel = escapeHtml(item.sourceLabel || "");
+      const globalBtnHtml =
+        !isGlobalScope && (category === "plugin" || category === "skill")
+          ? `<button type="button" class="global-pill-btn${isGlobalOn ? " is-global-on" : ""}" data-action="toggle-global" data-id="${safeId}" data-category="${category}" title="${escapeHtml(
+              isGlobalOn
+                ? `已全局开启 ${item.name}（所有对话与项目生效），点击可关闭全局`
+                : `一键全局开启 ${item.name}（所有对话与项目生效）`
+            )}">${isGlobalOn ? "全局已开" : "全局"}</button>`
+          : "";
+      const switchTitle = isGlobalScope
+        ? `${item.enabled ? "关闭" : "一键全局开启"} ${item.name}`
+        : `${item.enabled ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+
+      return `<div class="${rowCls}" data-id="${safeId}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${globalBtnHtml}<button type="button" class="toggle-switch" data-action="toggle-scope" data-id="${safeId}" data-category="${category}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" aria-label="${escapeHtml(
+        `${item.enabled ? "关闭" : "开启"} ${item.name}`
+      )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb"></span></button></div></div>`;
+    })
+    .join("");
+}
+
+function renderSsrAppHtml(templateHtml, state) {
+  if (!state) return templateHtml;
+  const s = state.summary || {};
+  const scope = state.selectedScope || "global";
+  const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
+  const safeJson = JSON.stringify(state).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+
+  return templateHtml
+    .replace("<!--QT_SSR_SUMMARY-->", () => escapeHtml(renderSsrSummaryText(s)))
+    .replace("<!--QT_SSR_SCOPE_OPTIONS-->", () => renderSsrScopeOptions(state))
+    .replace("<!--QT_SSR_PLUGINS_COUNT-->", () => `${Math.max(0, s.enabledPlugins ?? 0)}/${Math.max(0, s.totalPlugins ?? 0)}`)
+    .replace("<!--QT_SSR_DISABLE_ALL_ATTR-->", () => ((s.enabledPlugins ?? 0) === 0 ? " disabled" : ""))
+    .replace("<!--QT_SSR_PLUGINS-->", () =>
+      renderSsrItemRows(state.plugins, "plugin", scope, "暂无插件，点击右上角「+ 添加」导入或新建")
+    )
+    .replace("<!--QT_SSR_SKILLS_COUNT-->", () => `${Math.max(0, s.enabledSkills ?? 0)}/${Math.max(0, s.totalSkills ?? 0)}`)
+    .replace("<!--QT_SSR_PACK_BTN_CLASS-->", () => ((s.totalSkills ?? 0) === 0 ? " hidden" : ""))
+    .replace("<!--QT_SSR_SKILLS-->", () =>
+      renderSsrItemRows(state.skills, "skill", scope, "暂无独立 Skill，点击右上角「+ 添加」导入或新建")
+    )
+    .replace("<!--QT_SSR_MCPS_CLASS-->", () => (hasMcps ? "" : " hidden"))
+    .replace("<!--QT_SSR_MCPS_COUNT-->", () => `${Math.max(0, s.enabledMcps ?? 0)}/${Math.max(0, s.totalMcps ?? 0)}`)
+    .replace("<!--QT_SSR_MCPS-->", () => (hasMcps ? renderSsrItemRows(state.mcps, "mcp", scope, "") : ""))
+    .replace("/*QT_SSR_STATE*/null", () => safeJson);
+}
+
 // -------------------- MCP 工具与资源定义（全部 app-only，零 token 占用） --------------------
 
 const TOOLS = [
@@ -2376,10 +2785,14 @@ const TOOLS = [
   {
     name: "toggle_plugin",
     title: "切换全局插件",
-    description: "调用 agy plugin enable/disable 切换全局插件状态。",
+    description: "一键全局开启或关闭指定插件，支持保持当前项目视图不跳转。",
     inputSchema: {
       type: "object",
-      properties: { pluginName: { type: "string" }, enabled: { type: "boolean" } },
+      properties: {
+        pluginName: { type: "string" },
+        enabled: { type: "boolean" },
+        returnScope: { type: "string" },
+      },
       required: ["pluginName", "enabled"],
       additionalProperties: false,
     },
@@ -2425,6 +2838,23 @@ const TOOLS = [
     _meta: { ui: { visibility: ["app"] } },
   },
   {
+    name: "toggle_global_skill",
+    title: "一键全局切换独立 Skill",
+    description: "一键将任意独立 Skill 全局开启或关闭全局生效。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        dirName: { type: "string" },
+        enabled: { type: "boolean" },
+        scope: { type: "string" },
+      },
+      required: ["enabled"],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
     name: "toggle_mcp",
     title: "切换独立 MCP",
     description: "无损切换 mcp_config.json 中对应服务的 disabled 字段。",
@@ -2439,7 +2869,7 @@ const TOOLS = [
   {
     name: "add_plugin",
     title: "手动添加插件",
-    description: "从本地文件夹导入（支持自动打包）或直接新建自定义插件。",
+    description: "从本地文件夹导入（支持递归自动打包多 Skill）或直接新建自定义插件。",
     inputSchema: {
       type: "object",
       properties: {
@@ -2471,6 +2901,23 @@ const TOOLS = [
         enableNow: { type: "boolean" },
         scope: { type: "string" },
       },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "pack_skills_to_plugin",
+    title: "打包独立 Skill 为插件",
+    description: "将勾选的多个散装独立 Skill 无损整合打包为一个标准插件。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pluginName: { type: "string" },
+        skillNames: { type: "array", items: { type: "string" } },
+        enableNow: { type: "boolean" },
+        scope: { type: "string" },
+      },
+      required: ["pluginName", "skillNames"],
       additionalProperties: false,
     },
     _meta: { ui: { visibility: ["app"] } },
@@ -2519,11 +2966,12 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.6.0" },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.7.0" },
       });
       try {
         readAppHtml();
         readAppStorageSnapshot();
+        getSummariesDb();
       } catch {
         // 忽略
       }
@@ -2561,12 +3009,15 @@ async function handleRequest(msg) {
         return;
       }
       try {
+        const templateHtml = readAppHtml();
+        const ssrState = await scanAll({ scope: "", refreshRoots: false, isMount: true });
+        const renderedHtml = renderSsrAppHtml(templateHtml, ssrState);
         sendResult(id, {
           contents: [
             {
               uri: APP_URI,
               mimeType: APP_MIME,
-              text: readAppHtml(),
+              text: renderedHtml,
               _meta: { ui: { prefersBorder: false } },
             },
           ],
@@ -2584,7 +3035,7 @@ async function handleRequest(msg) {
       try {
         if (name === "open_panel") {
           const panelToken = `pt-${crypto.randomUUID()}`;
-          const state = await scanAll({ scope: "", refreshRoots: true, callMeta, isMount: true });
+          const state = await scanAll({ scope: "", refreshRoots: false, callMeta, isMount: true });
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: {
@@ -2611,7 +3062,12 @@ async function handleRequest(msg) {
           return;
         }
         if (name === "toggle_plugin") {
-          const result = await handleToggleGlobalPlugin(String(args.pluginName || ""), Boolean(args.enabled));
+          const returnScope = typeof args.returnScope === "string" && args.returnScope ? args.returnScope : "global";
+          const result = await handleToggleGlobalPlugin(
+            String(args.pluginName || ""),
+            Boolean(args.enabled),
+            returnScope
+          );
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
@@ -2651,6 +3107,19 @@ async function handleRequest(msg) {
           });
           return;
         }
+        if (name === "toggle_global_skill") {
+          const result = await handleToggleGlobalSkill({
+            id: String(args.id || ""),
+            dirName: String(args.dirName || ""),
+            enabled: Boolean(args.enabled),
+            scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
+          });
+          sendResult(id, {
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "全局切换失败" }],
+            structuredContent: result,
+          });
+          return;
+        }
         if (name === "toggle_mcp") {
           const scope = typeof args.scope === "string" ? args.scope : "global";
           const result = await handleToggleMcp(String(args.id || ""), Boolean(args.enabled), scope);
@@ -2672,6 +3141,14 @@ async function handleRequest(msg) {
           const result = await handleAddSkill(args);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "添加失败" }],
+            structuredContent: result,
+          });
+          return;
+        }
+        if (name === "pack_skills_to_plugin") {
+          const result = await handlePackSkillsToPlugin(args);
+          sendResult(id, {
+            content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "打包失败" }],
             structuredContent: result,
           });
           return;
