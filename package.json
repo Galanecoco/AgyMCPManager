@@ -1,0 +1,16 @@
+{
+  "name": "antigravity-quick-toggle",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "极简、纯中文、零 token 占用的 Antigravity Skills 与 MCP 快捷开关侧边栏插件",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "build": "node scripts/build-ui.mjs && node scripts/package-plugin.mjs",
+    "test": "node scripts/validate-plugin.mjs"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "esbuild": "^0.25.0"
+  }
+}
