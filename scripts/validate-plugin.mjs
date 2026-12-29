@@ -123,6 +123,30 @@ async function checkRuntimeProtocolAndLosslessToggles() {
   const mcpFile = path.join(projDir, ".agents", "mcp_config.json");
   const importSkillFile = path.join(tmpDir, "imported-note.md");
   const multiSkillPackDir = path.join(tmpDir, "multi-skill-pack");
+  const mockAgyScript = path.join(tmpDir, "mock-agy.mjs");
+
+  // 准备隔离的 mock agy 脚本，用于在临时 fakeHome 中安全模拟 agy plugin enable/disable
+  fs.writeFileSync(
+    mockAgyScript,
+    `import fs from "node:fs";
+import path from "node:path";
+const args = process.argv.slice(2);
+const cfgPath = path.join(process.env.USERPROFILE || process.env.HOME, ".gemini", "config", "config.json");
+let doc = {};
+if (fs.existsSync(cfgPath)) {
+  try { doc = JSON.parse(fs.readFileSync(cfgPath, "utf8")); } catch {}
+}
+if (!doc.plugins || typeof doc.plugins !== "object") doc.plugins = {};
+if (args[0] === "plugin" && (args[1] === "enable" || args[1] === "disable") && args[2]) {
+  const name = args[2];
+  doc.plugins[name] = { ...(doc.plugins[name] || {}), enabled: args[1] === "enable" };
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify(doc, null, 2), "utf8");
+}
+process.exit(0);
+`,
+    "utf8"
+  );
 
   // 准备隔离的测试插件库（含 alpha-plugin 未启用 + zeta-plugin 启用，验证严格 A-Z 排序不随开关跳动）
   const alphaPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "alpha-plugin");
@@ -198,6 +222,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
       USERPROFILE: fakeHome,
       HOME: fakeHome,
       ANTIGRAVITY_WORKSPACE: projDir,
+      QUICK_TOGGLE_AGY_MOCK_SCRIPT: mockAgyScript,
     },
     projDir
   );
@@ -321,6 +346,49 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.equal(disZeta.structuredContent.ok, true);
     assert.ok(!fs.existsSync(wsPluginManifest), "项目关闭插件后应移除项目内副本");
     console.log("[PASS] 固定 A-Z 排序、跨范围稳定 rowKey、宿主主题 SSR 缓存及项目插件写入校验通过");
+
+    // 校验：插件已在项目下开启时，再开启全局生效，应自动清理项目副本，确保只生效全局这一份
+    const enZetaProjAgain = await client.request("tools/call", {
+      name: "toggle_project_plugin",
+      arguments: { projectId: currentProj.id, pluginName: "zeta-plugin", enabled: true },
+    });
+    assert.equal(enZetaProjAgain.structuredContent.ok, true);
+    assert.ok(fs.existsSync(wsPluginManifest), "前置条件：项目内应存在 ws-zeta-plugin 副本");
+
+    const enZetaGlobal = await client.request("tools/call", {
+      name: "toggle_plugin",
+      arguments: { pluginName: "zeta-plugin", enabled: true, scope: "global" },
+    });
+    assert.equal(enZetaGlobal.structuredContent.ok, true);
+    assert.ok(
+      !fs.existsSync(path.join(projDir, ".agents", "plugins", "ws-zeta-plugin")),
+      "开启全局生效后，应自动清理项目内的 ws-zeta-plugin 副本，避免重复生效两份"
+    );
+    const projStateAfterGlobal = (
+      await client.request("tools/call", { name: "list_items", arguments: { scope: currentProj.id } })
+    ).structuredContent.state;
+    const zetaInProj = projStateAfterGlobal.plugins.find((p) => p.pluginName === "zeta-plugin");
+    assert.equal(zetaInProj.globalEnabled, true, "项目视图下应标记为全局已启用");
+    assert.equal(zetaInProj.enabled, false, "项目目录本身不应再残留重复开启副本");
+
+    // 校验反向防护：全局已生效时，再次在项目侧请求开启，不得重新复制项目副本
+    const dupProjEnable = await client.request("tools/call", {
+      name: "toggle_project_plugin",
+      arguments: { projectId: currentProj.id, pluginName: "zeta-plugin", enabled: true },
+    });
+    assert.equal(dupProjEnable.structuredContent.ok, true);
+    assert.ok(
+      !fs.existsSync(path.join(projDir, ".agents", "plugins", "ws-zeta-plugin")),
+      "全局已生效时，项目侧不得再创建重复副本"
+    );
+
+    // 还原全局关闭状态，并回到项目视图不影响后续断言
+    const disZetaGlobal = await client.request("tools/call", {
+      name: "toggle_plugin",
+      arguments: { pluginName: "zeta-plugin", enabled: false, returnScope: currentProj.id },
+    });
+    assert.equal(disZetaGlobal.structuredContent.ok, true);
+    console.log("[PASS] 全局生效自动清理项目重复副本及防重复双开校验通过");
 
     // 校验独立 Skill 无损关闭与重新开启
     const disSkill = await client.request("tools/call", {

@@ -1,7 +1,7 @@
 {
   "name": "quick-toggle",
   "displayName": "快捷开关",
-  "version": "1.9.0",
+  "version": "1.9.1",
   "description": "极简、纯中文、零 token 占用的 Antigravity 插件与独立 Skill 快捷开关，支持搜索、删除、固定 A-Z 排序、两阶段先滑后变色动效与鼠标点击最高优先级自动跟随。",
   "logo": "assets/logo.svg"
 }

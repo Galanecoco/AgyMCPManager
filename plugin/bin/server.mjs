@@ -368,6 +368,9 @@ function resolveAgyCandidates() {
 }
 
 async function runAgy(args, timeoutMs = 10000) {
+  if (process.env.QUICK_TOGGLE_AGY_MOCK_SCRIPT && existsFile(process.env.QUICK_TOGGLE_AGY_MOCK_SCRIPT)) {
+    return execCommand(process.execPath, [process.env.QUICK_TOGGLE_AGY_MOCK_SCRIPT, ...args], timeoutMs);
+  }
   const candidates = resolveAgyCandidates();
   let lastRes = null;
   for (const bin of candidates) {
@@ -1835,16 +1838,82 @@ async function handleToggleMcp(id, enabled, scope) {
   }
 }
 
+function cleanupProjectCopiesForGlobalPlugin(pluginName, projects = []) {
+  if (!pluginName || !Array.isArray(projects) || projects.length === 0) return;
+  const globalDest = path.join(os.homedir(), ".gemini", "config", "plugins", pluginName);
+  const globalDestKey = pathKey(globalDest);
+  const wsDirName = `${WS_PLUGIN_PREFIX}${pluginName}`;
+
+  for (const proj of projects) {
+    if (!proj || !proj.path || !existsDir(proj.path)) continue;
+    const pluginsDir = path.join(proj.path, ".agents", "plugins");
+    if (!existsDir(pluginsDir)) continue;
+    const disabledPluginsDir = path.join(proj.path, ".agents", "plugins-disabled");
+
+    let entries = [];
+    try {
+      entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    for (const ent of entries) {
+      if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
+      const fullPath = path.join(pluginsDir, ent.name);
+      if (pathKey(fullPath) === globalDestKey) continue;
+
+      let matched = ent.name === wsDirName || ent.name === pluginName;
+      if (!matched) {
+        const manifestPath = path.join(fullPath, "plugin.json");
+        if (existsFile(manifestPath)) {
+          try {
+            const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
+            if (manifest && typeof manifest.name === "string" && manifest.name.trim() === pluginName) {
+              matched = true;
+            }
+          } catch {
+            // 忽略单个损坏的 manifest
+          }
+        }
+      }
+      if (!matched) continue;
+
+      try {
+        if (ent.name.startsWith(WS_PLUGIN_PREFIX)) {
+          // Windows 上若插件子进程暂占目录句柄，先移除 manifest/mcp_config 确保立即失效，再带重试清理目录
+          for (const keyFile of ["plugin.json", "mcp_config.json"]) {
+            const kf = path.join(fullPath, keyFile);
+            if (fs.existsSync(kf)) {
+              try {
+                fs.rmSync(kf, { force: true });
+              } catch {
+                // 忽略
+              }
+            }
+          }
+          fs.rmSync(fullPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 60 });
+        } else {
+          const disabledTarget = path.join(disabledPluginsDir, ent.name);
+          if (fs.existsSync(disabledTarget)) {
+            fs.rmSync(disabledTarget, { recursive: true, force: true });
+          }
+          moveDirectoryLossless(fullPath, disabledTarget);
+        }
+      } catch {
+        // 单个项目清理失败不阻断全局切换主流程
+      }
+    }
+  }
+}
+
 async function handleToggleGlobalPlugin(pluginName, enabled, returnScope = "global") {
   const finalScope = returnScope || "global";
   if (!pluginName || pluginName === SELF_PLUGIN_NAME) {
     return { ok: false, error: "不支持切换此插件。", state: await scanAll({ scope: finalScope }) };
   }
 
-  if (globalPluginRegistry.size === 0) {
-    const projs = discoverAntigravityProjects();
-    scanUnifiedPluginCatalog(projs);
-  }
+  const projs = discoverAntigravityProjects();
+  scanUnifiedPluginCatalog(projs);
 
   const pluginInfo = globalPluginRegistry.get(pluginName);
   if (pluginInfo && pluginInfo.isBuiltin) {
@@ -1873,6 +1942,12 @@ async function handleToggleGlobalPlugin(pluginName, enabled, returnScope = "glob
 
   const subcmd = enabled ? "enable" : "disable";
   const res = await runAgy(["plugin", subcmd, pluginName], 10000);
+
+  // 开启全局生效时，自动清理各项目下已生效的同名副本，确保只生效全局这一份
+  if (res.ok && enabled) {
+    cleanupProjectCopiesForGlobalPlugin(pluginName, projs);
+  }
+
   const state = await scanAll({ scope: finalScope });
 
   if (!res.ok) {
@@ -1974,7 +2049,7 @@ async function handleDisableAllGlobalPlugins() {
 
 async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
   const projs = discoverAntigravityProjects();
-  if (globalPluginRegistry.size === 0) scanUnifiedPluginCatalog(projs);
+  scanUnifiedPluginCatalog(projs);
 
   const project = projectRegistry.get(projectId);
   if (!project || !existsDir(project.path)) {
@@ -1985,6 +2060,11 @@ async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
   }
 
   const pluginInfo = globalPluginRegistry.get(pluginName);
+  // 若该插件已在全局生效，则不再往项目内复制第二份，并清理可能残留的项目副本
+  if (enabled && pluginInfo && pluginInfo.enabled) {
+    cleanupProjectCopiesForGlobalPlugin(pluginName, [project]);
+    return { ok: true, state: await scanAll({ scope: projectId }) };
+  }
   const pluginsDir = path.join(project.path, ".agents", "plugins");
   const disabledPluginsDir = path.join(project.path, ".agents", "plugins-disabled");
   const wsDestDir = path.join(pluginsDir, `${WS_PLUGIN_PREFIX}${pluginName}`);
@@ -2373,7 +2453,10 @@ async function handleAddPlugin(args = {}) {
       await handleToggleProjectPlugin(scope, pluginSlug, true);
     }
   } else {
-    await runAgy(["plugin", enableNow ? "enable" : "disable", pluginSlug], 8000);
+    const res = await runAgy(["plugin", enableNow ? "enable" : "disable", pluginSlug], 8000);
+    if (res.ok && enableNow) {
+      cleanupProjectCopiesForGlobalPlugin(pluginSlug, projs);
+    }
   }
 
   return {
@@ -2655,7 +2738,10 @@ async function handlePackSkillsToPlugin(args = {}) {
       await handleToggleProjectPlugin(scope, pluginSlug, true);
     }
   } else {
-    await runAgy(["plugin", enableNow ? "enable" : "disable", pluginSlug], 8000);
+    const res = await runAgy(["plugin", enableNow ? "enable" : "disable", pluginSlug], 8000);
+    if (res.ok && enableNow) {
+      cleanupProjectCopiesForGlobalPlugin(pluginSlug, projs);
+    }
   }
 
   return {
