@@ -1651,9 +1651,12 @@ async function scanAll({
   const skills = scanStandaloneSkillsForScope(targetProject);
   const mcps = scanStandaloneMcpsForScope(targetProject);
 
+  const isProjectView = Boolean(targetProject);
   const sortItems = (arr) =>
     arr.sort((a, b) => {
-      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      const aOn = Boolean(a.enabled) || (isProjectView && Boolean(a.globalEnabled));
+      const bOn = Boolean(b.enabled) || (isProjectView && Boolean(b.globalEnabled));
+      if (aOn !== bOn) return aOn ? -1 : 1;
       return a.name.localeCompare(b.name, "zh-CN");
     });
 
@@ -1661,9 +1664,12 @@ async function scanAll({
   sortItems(skills);
   sortItems(mcps);
 
-  const enabledPlugins = plugins.filter((p) => p.enabled).length;
-  const enabledSkills = skills.filter((s) => s.enabled).length;
+  const enabledPlugins = plugins.filter((p) => p.enabled || (isProjectView && p.globalEnabled)).length;
+  const enabledSkills = skills.filter((s) => s.enabled || (isProjectView && s.globalEnabled)).length;
   const enabledMcps = mcps.filter((m) => m.enabled).length;
+  const canDisableAllPlugins = isProjectView
+    ? plugins.some((p) => p.enabled && !p.globalEnabled)
+    : enabledPlugins > 0;
 
   return {
     stateVersion: STATE_VERSION,
@@ -1682,6 +1688,7 @@ async function scanAll({
     summary: {
       enabledPlugins,
       totalPlugins: plugins.length,
+      canDisableAllPlugins,
       enabledSkills,
       totalSkills: skills.length,
       enabledMcps,
@@ -2688,6 +2695,9 @@ function renderSsrScopeOptions(state) {
   return opts.join("");
 }
 
+const SSR_LOCK_ICON_SVG =
+  '<svg class="toggle-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+
 function renderSsrItemRows(items, category, selectedScope, emptyText) {
   if (!Array.isArray(items) || items.length === 0) {
     return emptyText ? `<div class="empty-hint">${escapeHtml(emptyText)}</div>` : "";
@@ -2695,28 +2705,35 @@ function renderSsrItemRows(items, category, selectedScope, emptyText) {
   const isGlobalScope = selectedScope === "global";
   return items
     .map((item) => {
-      const isGlobalOn = Boolean(item.globalEnabled);
-      const effOn = Boolean(item.enabled) || (!isGlobalScope && isGlobalOn);
-      const rowCls = effOn ? "item-row" : "item-row is-disabled";
+      const isGlobalLocked =
+        !isGlobalScope && (category === "plugin" || category === "skill") && Boolean(item.globalEnabled);
+      const isChecked = isGlobalLocked || Boolean(item.enabled);
+      const rowCls = isChecked ? "item-row" : "item-row is-disabled";
       const safeId = escapeHtml(item.id || "");
       const safeName = escapeHtml(item.name || "");
       const safeSource = escapeHtml(item.source || "plugin");
       const safeLabel = escapeHtml(item.sourceLabel || "");
       const globalBtnHtml =
-        !isGlobalScope && (category === "plugin" || category === "skill")
-          ? `<button type="button" class="global-pill-btn${isGlobalOn ? " is-global-on" : ""}" data-action="toggle-global" data-id="${safeId}" data-category="${category}" title="${escapeHtml(
-              isGlobalOn
-                ? `已全局开启 ${item.name}（所有对话与项目生效），点击可关闭全局`
-                : `一键全局开启 ${item.name}（所有对话与项目生效）`
-            )}">${isGlobalOn ? "全局已开" : "全局"}</button>`
+        !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked
+          ? `<button type="button" class="global-pill-btn" data-action="toggle-global" data-id="${safeId}" data-category="${category}" title="${escapeHtml(
+              `一键全局开启 ${item.name}（所有对话与项目生效）`
+            )}">全局</button>`
           : "";
-      const switchTitle = isGlobalScope
-        ? `${item.enabled ? "关闭" : "一键全局开启"} ${item.name}`
-        : `${item.enabled ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+      const switchTitle = isGlobalLocked
+        ? "已在全局开启并锁定（如需关闭请将范围切换至「全局」）"
+        : isGlobalScope
+          ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
+          : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+      const switchCls = isGlobalLocked ? "toggle-switch is-locked" : "toggle-switch";
+      const lockedAttrs = isGlobalLocked ? ' disabled aria-disabled="true"' : "";
+      const thumbInner = isGlobalLocked ? SSR_LOCK_ICON_SVG : "";
+      const ariaLabel = isGlobalLocked
+        ? `${item.name} 已全局开启并锁定`
+        : `${isChecked ? "关闭" : "开启"} ${item.name}`;
 
-      return `<div class="${rowCls}" data-id="${safeId}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${globalBtnHtml}<button type="button" class="toggle-switch" data-action="toggle-scope" data-id="${safeId}" data-category="${category}" role="switch" aria-checked="${item.enabled ? "true" : "false"}" aria-label="${escapeHtml(
-        `${item.enabled ? "关闭" : "开启"} ${item.name}`
-      )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb"></span></button></div></div>`;
+      return `<div class="${rowCls}" data-id="${safeId}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${globalBtnHtml}<button type="button" class="${switchCls}" data-action="toggle-scope" data-id="${safeId}" data-category="${category}" role="switch" aria-checked="${isChecked ? "true" : "false"}"${lockedAttrs} aria-label="${escapeHtml(
+        ariaLabel
+      )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb">${thumbInner}</span></button></div></div>`;
     })
     .join("");
 }
@@ -2726,13 +2743,15 @@ function renderSsrAppHtml(templateHtml, state) {
   const s = state.summary || {};
   const scope = state.selectedScope || "global";
   const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
+  const canDisableAll =
+    typeof s.canDisableAllPlugins === "boolean" ? s.canDisableAllPlugins : (s.enabledPlugins ?? 0) > 0;
   const safeJson = JSON.stringify(state).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
 
   return templateHtml
     .replace("<!--QT_SSR_SUMMARY-->", () => escapeHtml(renderSsrSummaryText(s)))
     .replace("<!--QT_SSR_SCOPE_OPTIONS-->", () => renderSsrScopeOptions(state))
     .replace("<!--QT_SSR_PLUGINS_COUNT-->", () => `${Math.max(0, s.enabledPlugins ?? 0)}/${Math.max(0, s.totalPlugins ?? 0)}`)
-    .replace("<!--QT_SSR_DISABLE_ALL_ATTR-->", () => ((s.enabledPlugins ?? 0) === 0 ? " disabled" : ""))
+    .replace("<!--QT_SSR_DISABLE_ALL_ATTR-->", () => (canDisableAll ? "" : " disabled"))
     .replace("<!--QT_SSR_PLUGINS-->", () =>
       renderSsrItemRows(state.plugins, "plugin", scope, "暂无插件，点击右上角「+ 添加」导入或新建")
     )
@@ -2966,7 +2985,7 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.7.0" },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.7.1" },
       });
       try {
         readAppHtml();

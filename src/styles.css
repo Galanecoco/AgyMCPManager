@@ -662,10 +662,14 @@ body {
 }
 
 .toggle-thumb {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   width: 20px;
   height: 20px;
   border-radius: 9999px;
   background: var(--qt-thumb-off);
+  color: var(--qt-primary);
   transform: translateX(0);
   transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease;
 }
@@ -675,11 +679,28 @@ body {
   transform: translateX(18px);
 }
 
-.toggle-switch:active .toggle-thumb {
+.toggle-switch.is-locked {
+  background: var(--qt-primary);
+  opacity: 0.78;
+  cursor: not-allowed;
+}
+
+.toggle-switch.is-locked .toggle-thumb {
+  background: var(--qt-on-primary);
+  transform: translateX(18px);
+}
+
+.toggle-lock-icon {
+  width: 11px;
+  height: 11px;
+  display: block;
+}
+
+.toggle-switch:not(.is-locked):active .toggle-thumb {
   transform: translateX(0) scale(0.92);
 }
 
-.toggle-switch[aria-checked="true"]:active .toggle-thumb {
+.toggle-switch[aria-checked="true"]:not(.is-locked):active .toggle-thumb {
   transform: translateX(18px) scale(0.92);
 }
 

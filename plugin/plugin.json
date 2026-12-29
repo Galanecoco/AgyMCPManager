@@ -1,7 +1,7 @@
 {
   "name": "quick-toggle",
   "displayName": "快捷开关",
-  "version": "1.7.0",
+  "version": "1.7.1",
   "description": "极简、纯中文、零 token 占用的 Antigravity 插件与独立 Skill 快捷开关，首帧直出零黑屏、一键全局开启、多 Skill 自动整合打包、自动跟随项目切换。",
   "logo": "assets/logo.svg"
 }

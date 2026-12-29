@@ -5,7 +5,9 @@ import {
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
 const STATE_VERSION = 3;
-const app = new App({ name: "quick-toggle", version: "1.7.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.7.1" }, {});
+const LOCK_ICON_SVG =
+  '<svg class="toggle-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
@@ -140,7 +142,9 @@ function updateSummaryText(summary) {
   pluginsCountEl.textContent = `${pCount}/${pTotal}`;
   skillsCountEl.textContent = `${sCount}/${sTotal}`;
   if (mcpsCountEl) mcpsCountEl.textContent = `${mCount}/${mTotal}`;
-  disableAllBtn.disabled = pCount === 0;
+  const canDisableAll =
+    typeof summary?.canDisableAllPlugins === "boolean" ? summary.canDisableAllPlugins : pCount > 0;
+  disableAllBtn.disabled = !canDisableAll;
   togglePackSkillsBtn.classList.toggle("hidden", sTotal === 0);
   if (sTotal === 0) {
     packSkillsDrawerEl.classList.add("hidden");
@@ -175,11 +179,12 @@ function renderScopeOptions(state) {
 
 function createItemRow(item, category) {
   const isGlobalScope = selectedScope === "global";
-  const isGlobalOn = Boolean(item.globalEnabled);
-  const isEffectivelyOn = Boolean(item.enabled) || (!isGlobalScope && isGlobalOn);
+  const isGlobalLocked =
+    !isGlobalScope && (category === "plugin" || category === "skill") && Boolean(item.globalEnabled);
+  const isChecked = isGlobalLocked || Boolean(item.enabled);
 
   const row = document.createElement("div");
-  row.className = `item-row${isEffectivelyOn ? "" : " is-disabled"}`;
+  row.className = `item-row${isChecked ? "" : " is-disabled"}`;
   row.dataset.id = item.id || "";
   row.dataset.category = category;
 
@@ -201,36 +206,45 @@ function createItemRow(item, category) {
   const controls = document.createElement("div");
   controls.className = "item-controls";
 
-  // 在项目视图下，对每一个插件和独立 Skill 提供「一键全局开启 / 关闭」胶囊按钮
-  if (!isGlobalScope && (category === "plugin" || category === "skill")) {
+  // 在项目视图下，仅对尚未全局开启的插件/独立 Skill 显示「全局」一键开启按钮；
+  // 已全局开启的条目不展示文字提示，直接将右侧开关锁定在开启状态。
+  if (!isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked) {
     const globalBtn = document.createElement("button");
     globalBtn.type = "button";
-    globalBtn.className = `global-pill-btn${isGlobalOn ? " is-global-on" : ""}`;
+    globalBtn.className = "global-pill-btn";
     globalBtn.dataset.action = "toggle-global";
     globalBtn.dataset.id = item.id || "";
     globalBtn.dataset.category = category;
-    globalBtn.textContent = isGlobalOn ? "全局已开" : "全局";
-    globalBtn.title = isGlobalOn
-      ? `已全局开启 ${item.name}（所有对话与项目生效），点击可关闭全局`
-      : `一键全局开启 ${item.name}（所有对话与项目生效）`;
+    globalBtn.textContent = "全局";
+    globalBtn.title = `一键全局开启 ${item.name}（所有对话与项目生效）`;
     controls.appendChild(globalBtn);
   }
 
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
-  toggleBtn.className = "toggle-switch";
+  toggleBtn.className = `toggle-switch${isGlobalLocked ? " is-locked" : ""}`;
   toggleBtn.dataset.action = "toggle-scope";
   toggleBtn.dataset.id = item.id || "";
   toggleBtn.dataset.category = category;
   toggleBtn.setAttribute("role", "switch");
-  toggleBtn.setAttribute("aria-checked", item.enabled ? "true" : "false");
-  toggleBtn.setAttribute("aria-label", `${item.enabled ? "关闭" : "开启"} ${item.name}`);
-  toggleBtn.title = isGlobalScope
-    ? `${item.enabled ? "关闭" : "一键全局开启"} ${item.name}`
-    : `${item.enabled ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+  toggleBtn.setAttribute("aria-checked", isChecked ? "true" : "false");
+  if (isGlobalLocked) {
+    toggleBtn.disabled = true;
+    toggleBtn.setAttribute("aria-disabled", "true");
+    toggleBtn.setAttribute("aria-label", `${item.name} 已全局开启并锁定`);
+    toggleBtn.title = `已在全局开启并锁定（如需关闭请将范围切换至「全局」）`;
+  } else {
+    toggleBtn.setAttribute("aria-label", `${isChecked ? "关闭" : "开启"} ${item.name}`);
+    toggleBtn.title = isGlobalScope
+      ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
+      : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+  }
 
   const thumb = document.createElement("span");
   thumb.className = "toggle-thumb";
+  if (isGlobalLocked) {
+    thumb.innerHTML = LOCK_ICON_SVG;
+  }
   toggleBtn.appendChild(thumb);
 
   controls.appendChild(toggleBtn);
@@ -345,13 +359,21 @@ async function handleRowAction(btn) {
 
   try {
     if (action === "toggle-global") {
-      const nextGlobal = !Boolean(item.globalEnabled);
-      item.globalEnabled = nextGlobal;
-      btn.classList.toggle("is-global-on", nextGlobal);
-      btn.textContent = nextGlobal ? "全局已开" : "全局";
+      if (Boolean(item.globalEnabled)) return;
+      item.globalEnabled = true;
       if (row) {
-        row.classList.toggle("is-disabled", !item.enabled && !nextGlobal);
+        row.classList.remove("is-disabled");
+        const sw = row.querySelector(".toggle-switch");
+        if (sw) {
+          sw.classList.add("is-locked");
+          sw.disabled = true;
+          sw.setAttribute("aria-checked", "true");
+          sw.setAttribute("aria-disabled", "true");
+          const thumb = sw.querySelector(".toggle-thumb");
+          if (thumb) thumb.innerHTML = LOCK_ICON_SVG;
+        }
       }
+      btn.remove();
 
       let result;
       if (category === "plugin") {
@@ -359,7 +381,7 @@ async function handleRowAction(btn) {
           name: "toggle_plugin",
           arguments: {
             pluginName: item.pluginName || item.name,
-            enabled: nextGlobal,
+            enabled: true,
             returnScope: selectedScope,
           },
         });
@@ -369,7 +391,7 @@ async function handleRowAction(btn) {
           arguments: {
             id: item.id,
             dirName: item.dirName || item.name,
-            enabled: nextGlobal,
+            enabled: true,
             scope: selectedScope,
           },
         });
@@ -382,15 +404,15 @@ async function handleRowAction(btn) {
       if (payload && payload.ok === false && payload.error) {
         showToast(payload.error, false);
       } else {
-        showToast(
-          nextGlobal ? `已一键全局开启「${item.name}」` : `已关闭「${item.name}」的全局开启`,
-          true
-        );
+        showToast(`已一键全局开启「${item.name}」`, true);
       }
       return;
     }
 
     if (action === "toggle-scope") {
+      if (selectedScope !== "global" && Boolean(item.globalEnabled)) {
+        return;
+      }
       const nextEnabled = !item.enabled;
       item.enabled = nextEnabled;
       if (selectedScope === "global") item.globalEnabled = nextEnabled;

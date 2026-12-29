@@ -347,6 +347,12 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const globDemoSkill = globOnSkill.structuredContent.state.skills.find((s) => s.dirName === "demo-skill");
     assert.equal(globDemoSkill.globalEnabled, true);
 
+    // 校验已全局开启后，项目视图 SSR 直接把开关锁死在开启态且不再出现“全局已开”文字
+    const lockedRead = await client.request("resources/read", { uri: "ui://quick-toggle/app.html" });
+    const lockedHtml = lockedRead.contents[0].text;
+    assert.ok(!lockedHtml.includes("全局已开"), "不应显示「全局已开」文字提示");
+    assert.ok(lockedHtml.includes("toggle-switch is-locked") && lockedHtml.includes("toggle-lock-icon"), "全局已开启条目应将开关锁定在开启状态并显示锁图标");
+
     const globOffSkill = await client.request("tools/call", {
       name: "toggle_global_skill",
       arguments: { dirName: "demo-skill", enabled: false, scope: currentProj.id },
