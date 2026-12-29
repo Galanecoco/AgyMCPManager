@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "quick-toggle", version: "1.2.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.3.0" }, {});
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
@@ -53,15 +53,19 @@ function applyTheme(ctx) {
   }
 }
 
+function updateSummaryText(pCount, sCount, mCount) {
+  summaryEl.textContent = `已启用：${pCount} 个插件 · ${sCount} 个 Skill · ${mCount} 个 MCP`;
+  disableAllBtn.disabled = pCount === 0;
+}
+
 function renderScopeOptions(state) {
-  const prevValue = state.selectedScope || selectedScope || "global";
-  selectedScope = prevValue;
+  selectedScope = state.selectedScope || selectedScope || "global";
 
   scopeSelectEl.replaceChildren();
 
   const globalOpt = document.createElement("option");
   globalOpt.value = "global";
-  globalOpt.textContent = "全局（默认）";
+  globalOpt.textContent = "全局（普通对话默认）";
   scopeSelectEl.appendChild(globalOpt);
 
   const projects = Array.isArray(state.projects) ? state.projects : [];
@@ -111,9 +115,23 @@ function createItemRow(item, category) {
 
   toggleBtn.addEventListener("click", async () => {
     const nextEnabled = !item.enabled;
-    row.classList.add("is-busy");
+    // 0ms 乐观更新，丝滑响应
+    item.enabled = nextEnabled;
     toggleBtn.setAttribute("aria-checked", nextEnabled ? "true" : "false");
+    row.classList.toggle("is-disabled", !nextEnabled);
+    if (currentState?.summary) {
+      const delta = nextEnabled ? 1 : -1;
+      if (category === "plugin") currentState.summary.enabledPlugins += delta;
+      else if (category === "skill") currentState.summary.enabledSkills += delta;
+      else currentState.summary.enabledMcps += delta;
+      updateSummaryText(
+        Math.max(0, currentState.summary.enabledPlugins),
+        Math.max(0, currentState.summary.enabledSkills),
+        Math.max(0, currentState.summary.enabledMcps)
+      );
+    }
 
+    toggleBtn.disabled = true;
     try {
       let result;
       if (category === "plugin") {
@@ -138,35 +156,27 @@ function createItemRow(item, category) {
       } else if (category === "skill") {
         result = await app.callServerTool({
           name: "toggle_skill",
-          arguments: {
-            id: item.id,
-            enabled: nextEnabled,
-            scope: selectedScope,
-          },
+          arguments: { id: item.id, enabled: nextEnabled, scope: selectedScope },
         });
       } else {
         result = await app.callServerTool({
           name: "toggle_mcp",
-          arguments: {
-            id: item.id,
-            enabled: nextEnabled,
-            scope: selectedScope,
-          },
+          arguments: { id: item.id, enabled: nextEnabled, scope: selectedScope },
         });
       }
 
       const payload = result?.structuredContent;
       if (payload?.state) {
         renderState(payload.state);
-      } else {
-        await refreshList(selectedScope);
       }
       if (payload && payload.ok === false && payload.error) {
         showToast(payload.error, false);
       }
     } catch (err) {
       showToast(`操作失败：${err?.message || "未知错误"}`, false);
-      await refreshList(selectedScope);
+      await refreshList(selectedScope, true);
+    } finally {
+      toggleBtn.disabled = false;
     }
   });
 
@@ -203,33 +213,27 @@ function renderState(state) {
   const pCount = state.summary?.enabledPlugins ?? 0;
   const sCount = state.summary?.enabledSkills ?? 0;
   const mCount = state.summary?.enabledMcps ?? 0;
-  summaryEl.textContent = `已启用：${pCount} 个插件 · ${sCount} 个 Skill · ${mCount} 个 MCP`;
+  updateSummaryText(pCount, sCount, mCount);
 
-  pluginsTitleEl.textContent =
-    selectedScope === "global" ? "全局插件" : "项目插件（写入 .agents/plugins/）";
+  pluginsTitleEl.textContent = "插件";
   renderList(pluginsListEl, state.plugins, "plugin", "暂无已安装插件");
-  disableAllBtn.disabled = pCount === 0;
 
   const hasSkills = Array.isArray(state.skills) && state.skills.length > 0;
   skillsSectionEl.classList.toggle("hidden", !hasSkills);
-  if (hasSkills) {
-    renderList(skillsListEl, state.skills, "skill", "");
-  }
+  if (hasSkills) renderList(skillsListEl, state.skills, "skill", "");
 
   const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
   mcpsSectionEl.classList.toggle("hidden", !hasMcps);
-  if (hasMcps) {
-    renderList(mcpsListEl, state.mcps, "mcp", "");
-  }
+  if (hasMcps) renderList(mcpsListEl, state.mcps, "mcp", "");
 }
 
-async function refreshList(scope = selectedScope) {
+async function refreshList(scope = selectedScope, forceRefresh = false) {
   if (isLoading) return;
   setRefreshing(true);
   try {
     const result = await app.callServerTool({
       name: "list_items",
-      arguments: scope ? { scope } : {},
+      arguments: { scope: scope || "", forceRefresh },
     });
     if (result?.structuredContent?.state) {
       renderState(result.structuredContent.state);
@@ -242,12 +246,12 @@ async function refreshList(scope = selectedScope) {
 }
 
 refreshBtn.addEventListener("click", () => {
-  void refreshList(selectedScope);
+  void refreshList(selectedScope, true);
 });
 
 scopeSelectEl.addEventListener("change", () => {
   selectedScope = scopeSelectEl.value || "global";
-  void refreshList(selectedScope);
+  void refreshList(selectedScope, false);
 });
 
 disableAllBtn.addEventListener("click", async () => {
@@ -259,9 +263,7 @@ disableAllBtn.addEventListener("click", async () => {
       arguments: { scope: selectedScope },
     });
     const payload = result?.structuredContent;
-    if (payload?.state) {
-      renderState(payload.state);
-    }
+    if (payload?.state) renderState(payload.state);
     if (payload?.ok === false && payload?.error) {
       showToast(payload.error, false);
     } else {
@@ -269,14 +271,12 @@ disableAllBtn.addEventListener("click", async () => {
     }
   } catch (err) {
     showToast(`操作失败：${err?.message || "未知错误"}`, false);
-    await refreshList(selectedScope);
+    await refreshList(selectedScope, true);
   }
 });
 
 app.ontoolinput = () => {
-  if (!currentState) {
-    summaryEl.textContent = "正在扫描…";
-  }
+  if (!currentState) summaryEl.textContent = "加载中…";
 };
 
 app.ontoolresult = (result) => {
@@ -293,11 +293,12 @@ async function init() {
   await app.connect();
   applyTheme(app.getHostContext());
 
+  // 仅当宿主 1.2 秒内未推送 toolresult 时才兜底拉取一次，避免双重请求卡顿
   setTimeout(() => {
     if (!initialDataReceived) {
-      void refreshList("");
+      void refreshList("", false);
     }
-  }, 180);
+  }, 1200);
 }
 
 init().catch((err) => {

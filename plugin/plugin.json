@@ -1,7 +1,7 @@
 {
   "name": "quick-toggle",
   "displayName": "快捷开关",
-  "version": "1.2.0",
-  "description": "极简、纯中文、零 token 占用的 Antigravity 插件、Skills 与 MCP 快捷开关，支持识别本机全部项目并独立写入项目 .agents/plugins/。",
+  "version": "1.3.0",
+  "description": "极简、纯中文、零 token 占用的 Antigravity 插件、Skills 与 MCP 快捷开关，秒开无闪烁，支持内置插件及按项目独立写入 .agents/plugins/。",
   "logo": "assets/logo.svg"
 }

@@ -1,12 +1,10 @@
 #!/usr/bin/env node
 /**
- * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server
+ * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.3.0
  * - 全部工具均设置 _meta.ui.visibility = ["app"]，零 token 占用
- * - 仅注册 aux_pane 与 global 侧边栏入口
- * - 自动识别本机全部 Antigravity 项目（~/.gemini/config/projects/*.json + 当前工作区）
- * - 支持在“全局”及任意“项目”下独立列出并开关本机全部插件：
- *   - 全局视图：调用 agy plugin enable/disable
- *   - 项目视图：直接写入/移除该项目 .agents/plugins/ws-<name>/（使用 ws- 前缀绕过全局禁用覆盖，实现全局默认关闭、各项目独立开启）
+ * - 预热缓存 + 非阻塞 roots 探测，open_panel 毫秒级响应，告别卡顿与黑屏
+ * - 完整识别用户插件与内置插件（含 Swarm）
+ * - 全局与项目视图统一极简插件架构：全局用 agy plugin enable/disable，项目直接写入 .agents/plugins/ws-<name>/
  */
 
 import fs from "node:fs";
@@ -24,6 +22,7 @@ const SELF_PLUGIN_NAME = "quick-toggle";
 const WS_PLUGIN_PREFIX = "ws-";
 const APP_URI = "ui://quick-toggle/app.html";
 const APP_MIME = "text/html;profile=mcp-app";
+const CACHE_TTL_MS = 5000;
 
 function parseArgs(argv) {
   let dataDir = "";
@@ -40,17 +39,23 @@ function parseArgs(argv) {
 
 const { dataDir: PLUGIN_DATA } = parseArgs(process.argv);
 
-// 运行时状态与服务端安全注册表
+// 运行时状态与缓存
 let clientRoots = [];
 let clientSupportsRoots = false;
 let nextOutboundId = 1;
 const pendingOutbound = new Map();
 let cachedAgyBin = null;
+let cachedHtml = null;
 
-let projectRegistry = new Map(); // projectId -> { id, name, path, isCurrent }
-let globalPluginRegistry = new Map(); // pluginName -> { name, sourcePath, enabled, skillCount, mcpCount, sourceLabel }
+let projectRegistry = new Map();
+let globalPluginRegistry = new Map();
 let skillRegistry = new Map();
 let mcpRegistry = new Map();
+
+let catalogCache = {
+  at: 0,
+  plugins: null,
+};
 
 // -------------------- JSON-RPC 2.0 传输层 --------------------
 
@@ -68,7 +73,7 @@ function sendError(id, code, message, data) {
   sendMessage({ jsonrpc: "2.0", id, error: err });
 }
 
-function sendClientRequest(method, params = {}, timeoutMs = 1500) {
+function sendClientRequest(method, params = {}, timeoutMs = 300) {
   return new Promise((resolve, reject) => {
     const id = `srv-${nextOutboundId++}`;
     const timer = setTimeout(() => {
@@ -80,10 +85,10 @@ function sendClientRequest(method, params = {}, timeoutMs = 1500) {
   });
 }
 
-async function refreshClientRoots() {
+async function refreshClientRootsAsync() {
   if (!clientSupportsRoots) return;
   try {
-    const res = await sendClientRequest("roots/list", {}, 1500);
+    const res = await sendClientRequest("roots/list", {}, 300);
     if (res && Array.isArray(res.roots)) {
       const parsed = [];
       for (const r of res.roots) {
@@ -94,7 +99,7 @@ async function refreshClientRoots() {
       clientRoots = parsed;
     }
   } catch {
-    // 宿主不支持或超时时静默忽略
+    // 非阻塞：超时或不支持时静默忽略
   }
 }
 
@@ -103,9 +108,7 @@ async function refreshClientRoots() {
 function uriToLocalPath(uri) {
   if (!uri || typeof uri !== "string") return "";
   try {
-    if (uri.startsWith("file://")) {
-      return fileURLToPath(uri);
-    }
+    if (uri.startsWith("file://")) return fileURLToPath(uri);
     return uri;
   } catch {
     return "";
@@ -193,16 +196,14 @@ function parseJsonc(raw) {
     out += ch;
   }
 
-  const withoutTrailingCommas = out.replace(/,\s*([}\]])/g, "$1");
-  return JSON.parse(withoutTrailingCommas);
+  return JSON.parse(out.replace(/,\s*([}\]])/g, "$1"));
 }
 
 function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  const content = `${JSON.stringify(data, null, 2)}\n`;
-  fs.writeFileSync(tmpPath, content, "utf8");
+  fs.writeFileSync(tmpPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
   fs.renameSync(tmpPath, filePath);
 }
 
@@ -214,12 +215,10 @@ function readSkillDisplayName(skillDir, fallbackName) {
     const fm = text.match(/^---\r?\n([\s\S]*?)\r?\n---/);
     if (fm) {
       const nameMatch = fm[1].match(/^name\s*:\s*["']?([^"'\r\n]+)["']?/m);
-      if (nameMatch && nameMatch[1].trim()) {
-        return nameMatch[1].trim();
-      }
+      if (nameMatch && nameMatch[1].trim()) return nameMatch[1].trim();
     }
   } catch {
-    // 忽略读取失败
+    // 忽略
   }
   return fallbackName;
 }
@@ -229,11 +228,7 @@ function execCommand(command, args, timeoutMs = 8000) {
     execFile(
       command,
       args,
-      {
-        timeout: timeoutMs,
-        windowsHide: true,
-        maxBuffer: 2 * 1024 * 1024,
-      },
+      { timeout: timeoutMs, windowsHide: true, maxBuffer: 2 * 1024 * 1024 },
       (error, stdout, stderr) => {
         if (error) {
           resolve({
@@ -245,11 +240,7 @@ function execCommand(command, args, timeoutMs = 8000) {
           });
           return;
         }
-        resolve({
-          ok: true,
-          stdout: String(stdout || ""),
-          stderr: String(stderr || ""),
-        });
+        resolve({ ok: true, stdout: String(stdout || ""), stderr: String(stderr || "") });
       }
     );
   });
@@ -326,9 +317,6 @@ function detectCurrentWorkspaceRoots() {
   return unique;
 }
 
-/**
- * 扫描 ~/.gemini/config/projects/*.json 获取所有 Antigravity 项目，并与当前工作区合并
- */
 function discoverAntigravityProjects() {
   const currentRoots = detectCurrentWorkspaceRoots();
   const currentKeys = new Set(currentRoots.map(pathKey));
@@ -380,12 +368,11 @@ function discoverAntigravityProjects() {
           mtimeMs: stat.mtimeMs,
         });
       } catch {
-        // 忽略无法解析的项目配置
+        // 忽略
       }
     }
   }
 
-  // 如果当前打开的工作区不在 projects/*.json 中，也补充进来
   currentRoots.forEach((rootPath, idx) => {
     const key = pathKey(rootPath);
     if (seenPathKeys.has(key)) return;
@@ -399,7 +386,6 @@ function discoverAntigravityProjects() {
     });
   });
 
-  // 当前项目排最前，其余按最近活跃时间倒序
   discovered.sort((a, b) => {
     if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
     if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
@@ -419,7 +405,7 @@ function discoverAntigravityProjects() {
   }));
 }
 
-// -------------------- 独立 Skills 扫描（不含插件自带） --------------------
+// -------------------- 独立 Skills / MCP 扫描 --------------------
 
 function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs }) {
   const results = [];
@@ -437,24 +423,22 @@ function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs }) 
       if (ent.name.startsWith(".")) continue;
       const fullPath = path.join(dirPath, ent.name);
       let isDir = ent.isDirectory();
-      if (!isDir && ent.isSymbolicLink()) {
-        isDir = existsDir(fullPath);
-      }
+      if (!isDir && ent.isSymbolicLink()) isDir = existsDir(fullPath);
       if (!isDir) continue;
+
       const dedupeKey = ent.name.toLowerCase();
       if (seenDirNames.has(dedupeKey)) continue;
       seenDirNames.add(dedupeKey);
 
       const displayName = readSkillDisplayName(fullPath, ent.name);
       const id = `skill:${rootKey}:${ent.name}`;
-      const targetDisabledDir = disabledDirs[0];
 
       skillRegistry.set(id, {
         kind: "standalone",
         dirName: ent.name,
         currentPath: fullPath,
         activeDir,
-        disabledDir: targetDisabledDir,
+        disabledDir: disabledDirs[0],
         enabled,
       });
 
@@ -470,9 +454,7 @@ function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs }) 
   };
 
   readEntries(activeDir, true);
-  for (const d of disabledDirs) {
-    readEntries(d, false);
-  }
+  for (const d of disabledDirs) readEntries(d, false);
   return results;
 }
 
@@ -515,16 +497,13 @@ function scanStandaloneSkillsForScope(targetProject) {
   return list;
 }
 
-// -------------------- 独立 MCP 扫描（不含插件自带） --------------------
-
 function readMcpConfigFile(filePath) {
   if (!existsFile(filePath)) return null;
   try {
     const raw = fs.readFileSync(filePath, "utf8");
     if (!raw.trim()) return { mcpServers: {} };
     const parsed = parseJsonc(raw);
-    if (!parsed || typeof parsed !== "object") return { mcpServers: {} };
-    return parsed;
+    return parsed && typeof parsed === "object" ? parsed : { mcpServers: {} };
   } catch {
     return null;
   }
@@ -532,9 +511,7 @@ function readMcpConfigFile(filePath) {
 
 function scanMcpFile({ scope, scopeLabel, scopeKey, filePath }) {
   const data = readMcpConfigFile(filePath);
-  if (!data || !data.mcpServers || typeof data.mcpServers !== "object") {
-    return [];
-  }
+  if (!data || !data.mcpServers || typeof data.mcpServers !== "object") return [];
   const items = [];
   for (const [serverName, cfg] of Object.entries(data.mcpServers)) {
     if (!cfg || typeof cfg !== "object") continue;
@@ -577,13 +554,14 @@ function scanStandaloneMcpsForScope(targetProject) {
   });
 }
 
-// -------------------- 本机全部插件扫描（全局库 + 项目 .agents/plugins/ 状态） --------------------
+// -------------------- 全部插件扫描（用户插件 + 内置插件 Swarm，毫秒级缓存） --------------------
 
-function buildPluginBadgeLabel(skillCount, mcpCount) {
+function buildPluginBadgeLabel(skillCount, mcpCount, isBuiltin) {
   const parts = [];
   if (skillCount > 0) parts.push(`${skillCount} Skill`);
   if (mcpCount > 0) parts.push(`${mcpCount} MCP`);
-  return parts.length > 0 ? parts.join(" · ") : "插件";
+  if (parts.length > 0) return parts.join(" · ");
+  return isBuiltin ? "内置插件" : "插件";
 }
 
 function normalizeGlobalPluginRecord(raw) {
@@ -592,8 +570,20 @@ function normalizeGlobalPluginRecord(raw) {
   const name = raw.name || raw.id || (rawPath ? path.basename(rawPath) : "");
   if (!name || name === SELF_PLUGIN_NAME) return null;
 
-  const fallbackPath = path.join(os.homedir(), ".gemini", "config", "plugins", name);
-  const sourcePath = rawPath && existsDir(rawPath) ? normalizePath(rawPath) : existsDir(fallbackPath) ? fallbackPath : "";
+  const userFallback = path.join(os.homedir(), ".gemini", "config", "plugins", name);
+  const builtinFallback = path.join(os.homedir(), ".gemini", "antigravity", "builtin", "plugins", name);
+  const sourcePath =
+    rawPath && existsDir(rawPath)
+      ? normalizePath(rawPath)
+      : existsDir(userFallback)
+        ? userFallback
+        : existsDir(builtinFallback)
+          ? builtinFallback
+          : "";
+
+  const isBuiltin = Boolean(
+    raw.isBuiltin || (sourcePath && sourcePath.toLowerCase().includes(`${path.sep}builtin${path.sep}plugins${path.sep}`))
+  );
 
   let enabled = true;
   if (typeof raw.enabled === "boolean") enabled = raw.enabled;
@@ -632,26 +622,14 @@ function normalizeGlobalPluginRecord(raw) {
     name,
     pluginName: name,
     sourcePath,
+    isBuiltin,
     enabled,
     skillCount,
     mcpCount,
     source: "plugin",
-    sourceLabel: buildPluginBadgeLabel(skillCount, mcpCount),
+    sourceLabel: buildPluginBadgeLabel(skillCount, mcpCount, isBuiltin),
     kind: "plugin",
   };
-}
-
-async function queryGlobalPluginsViaAgyCli() {
-  const res = await runAgy(["plugin", "list", "--json"], 6000);
-  if (!res.ok || !res.stdout.trim()) return null;
-  try {
-    const parsed = JSON.parse(res.stdout);
-    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.plugins) ? parsed.plugins : null;
-    if (!arr) return null;
-    return arr.map(normalizeGlobalPluginRecord).filter(Boolean);
-  } catch {
-    return null;
-  }
 }
 
 function queryGlobalPluginsViaLanguageServer() {
@@ -679,7 +657,7 @@ function queryGlobalPluginsViaLanguageServer() {
         path: "/exa.language_server_pb.LanguageServerService/GetAllPlugins",
         method: "POST",
         headers,
-        timeout: 2500,
+        timeout: 800,
       },
       (res) => {
         if (res.statusCode !== 200) {
@@ -696,12 +674,8 @@ function queryGlobalPluginsViaLanguageServer() {
           try {
             const parsed = JSON.parse(raw);
             const arr = Array.isArray(parsed.plugins) ? parsed.plugins : [];
-            resolve(
-              arr
-                .filter((p) => p && !p.isBuiltin)
-                .map(normalizeGlobalPluginRecord)
-                .filter(Boolean)
-            );
+            // 保留全部插件（含内置插件 Swarm）
+            resolve(arr.map(normalizeGlobalPluginRecord).filter(Boolean));
           } catch {
             resolve(null);
           }
@@ -719,53 +693,91 @@ function queryGlobalPluginsViaLanguageServer() {
   });
 }
 
-function queryGlobalPluginsFromDisk() {
-  const pluginDir = path.join(os.homedir(), ".gemini", "config", "plugins");
-  if (!existsDir(pluginDir)) return [];
-  const records = [];
-  let entries = [];
+async function queryGlobalPluginsViaAgyCli() {
+  const res = await runAgy(["plugin", "list", "--json"], 4000);
+  if (!res.ok || !res.stdout.trim()) return null;
   try {
-    entries = fs.readdirSync(pluginDir, { withFileTypes: true });
+    const parsed = JSON.parse(res.stdout);
+    const arr = Array.isArray(parsed) ? parsed : Array.isArray(parsed.plugins) ? parsed.plugins : null;
+    if (!arr) return null;
+    return arr.map(normalizeGlobalPluginRecord).filter(Boolean);
   } catch {
-    return [];
+    return null;
   }
-  for (const ent of entries) {
-    if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
-    const fullPath = path.join(pluginDir, ent.name);
-    const manifestPath = path.join(fullPath, "plugin.json");
-    if (!existsFile(manifestPath)) continue;
+}
+
+function queryPluginsFromDirs(dirs) {
+  const records = [];
+  const seen = new Set();
+
+  for (const { dirPath, isBuiltin } of dirs) {
+    if (!existsDir(dirPath)) continue;
+    let entries = [];
     try {
-      const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
-      const name = manifest.name || ent.name;
-      if (name === SELF_PLUGIN_NAME) continue;
-      const rec = normalizeGlobalPluginRecord({
-        name,
-        disabled: Boolean(manifest.disabled),
-        path: fullPath,
-      });
-      if (rec) records.push(rec);
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
     } catch {
-      // 忽略损坏清单
+      continue;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
+      const fullPath = path.join(dirPath, ent.name);
+      const manifestPath = path.join(fullPath, "plugin.json");
+      if (!existsFile(manifestPath)) continue;
+      try {
+        const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
+        const name = manifest.name || ent.name;
+        if (name === SELF_PLUGIN_NAME || seen.has(name)) continue;
+        seen.add(name);
+        const rec = normalizeGlobalPluginRecord({
+          name,
+          isBuiltin,
+          disabled: Boolean(manifest.disabled),
+          path: fullPath,
+        });
+        if (rec) records.push(rec);
+      } catch {
+        // 忽略
+      }
     }
   }
   return records;
 }
 
-async function scanGlobalPluginCatalog() {
-  let plugins = await queryGlobalPluginsViaAgyCli();
-  if (!plugins) plugins = await queryGlobalPluginsViaLanguageServer();
-  if (!plugins) plugins = queryGlobalPluginsFromDisk();
+async function scanGlobalPluginCatalog({ forceRefresh = false } = {}) {
+  const now = Date.now();
+  if (!forceRefresh && catalogCache.plugins && now - catalogCache.at < CACHE_TTL_MS) {
+    return catalogCache.plugins;
+  }
+
+  // 优先走本地 Language Server（约 40-50ms，且同时包含用户插件与 Swarm 等内置插件的实时状态）
+  let plugins = await queryGlobalPluginsViaLanguageServer();
+
+  // 若 LS 不可达，走 agy CLI 并补充扫描内置插件目录（确保 Swarm 等内置插件一定可见）
+  if (!plugins) {
+    const cliPlugins = (await queryGlobalPluginsViaAgyCli()) || [];
+    const diskPlugins = queryPluginsFromDirs([
+      { dirPath: path.join(os.homedir(), ".gemini", "config", "plugins"), isBuiltin: false },
+      { dirPath: path.join(os.homedir(), ".gemini", "antigravity", "builtin", "plugins"), isBuiltin: true },
+    ]);
+
+    const merged = new Map();
+    for (const dp of diskPlugins) merged.set(dp.name, dp);
+    for (const cp of cliPlugins) merged.set(cp.name, cp);
+    plugins = [...merged.values()];
+  }
 
   globalPluginRegistry = new Map();
   for (const p of plugins) {
     globalPluginRegistry.set(p.name, p);
   }
+  catalogCache = { at: Date.now(), plugins };
   return plugins;
 }
 
-/**
- * 读取指定项目 .agents/plugins/ 中已启用的插件集合
- */
+function invalidateCatalogCache() {
+  catalogCache.at = 0;
+}
+
 function readProjectPluginNames(projectPath) {
   const pluginsDir = path.join(projectPath, ".agents", "plugins");
   const enabledNames = new Set();
@@ -817,17 +829,15 @@ function buildPluginsForProject(project, globalPlugins) {
   }));
 }
 
-// -------------------- 汇总扫描 --------------------
+// -------------------- 汇总扫描（毫秒级返回） --------------------
 
-async function scanAll({ scope = "" } = {}) {
-  await refreshClientRoots();
+async function scanAll({ scope = "", forceRefresh = false } = {}) {
   skillRegistry = new Map();
   mcpRegistry = new Map();
 
   const projects = discoverAntigravityProjects();
-  const globalPlugins = await scanGlobalPluginCatalog();
+  const globalPlugins = await scanGlobalPluginCatalog({ forceRefresh });
 
-  // 解析当前选中的范围：若未指定，优先选中当前工作区项目，否则为 global
   let selectedScope = scope;
   if (!selectedScope) {
     const currentProj = projects.find((p) => p.isCurrent);
@@ -885,21 +895,15 @@ async function scanAll({ scope = "" } = {}) {
 // -------------------- 无损开关实现 --------------------
 
 function moveDirectoryLossless(srcPath, destPath) {
-  if (!existsDir(srcPath)) {
-    throw new Error("未找到对应目录，请先刷新列表。");
-  }
-  if (fs.existsSync(destPath)) {
-    throw new Error("目标位置已存在同名目录，已中止操作以防止覆盖。");
-  }
+  if (!existsDir(srcPath)) throw new Error("未找到对应目录，请先刷新列表。");
+  if (fs.existsSync(destPath)) throw new Error("目标位置已存在同名目录，已中止操作以防止覆盖。");
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
   try {
     fs.renameSync(srcPath, destPath);
   } catch (err) {
     if (err && err.code === "EXDEV") {
       fs.cpSync(srcPath, destPath, { recursive: true, preserveTimestamps: true });
-      if (!existsDir(destPath)) {
-        throw new Error("跨卷复制失败，原目录已完整保留。");
-      }
+      if (!existsDir(destPath)) throw new Error("跨卷复制失败，原目录已完整保留。");
       fs.rmSync(srcPath, { recursive: true, force: false });
     } else {
       throw err;
@@ -908,30 +912,23 @@ function moveDirectoryLossless(srcPath, destPath) {
 }
 
 async function handleToggleSkill(id, enabled, scope) {
-  if (skillRegistry.size === 0) {
-    await scanAll({ scope });
-  }
+  if (skillRegistry.size === 0) await scanAll({ scope });
   const entry = skillRegistry.get(id);
   if (!entry) {
-    const state = await scanAll({ scope });
-    return { ok: false, error: "未找到该独立 Skill，已自动刷新列表。", state };
+    return { ok: false, error: "未找到该独立 Skill，已自动刷新。", state: await scanAll({ scope }) };
   }
 
   const targetDir = enabled ? entry.activeDir : entry.disabledDir;
   const destPath = path.join(targetDir, entry.dirName);
-
   if (pathKey(entry.currentPath) === pathKey(destPath)) {
-    const state = await scanAll({ scope });
-    return { ok: true, state };
+    return { ok: true, state: await scanAll({ scope }) };
   }
 
   try {
     moveDirectoryLossless(entry.currentPath, destPath);
-    const state = await scanAll({ scope });
-    return { ok: true, state };
+    return { ok: true, state: await scanAll({ scope }) };
   } catch (err) {
-    const state = await scanAll({ scope });
-    return { ok: false, error: `切换失败：${err.message}`, state };
+    return { ok: false, error: `切换失败：${err.message}`, state: await scanAll({ scope }) };
   }
 }
 
@@ -939,11 +936,8 @@ function saveMcpBackupSnapshot(filePath, serverName, configObj) {
   try {
     const stashFile = path.join(PLUGIN_DATA, "mcp-backup.json");
     let stash = {};
-    if (existsFile(stashFile)) {
-      stash = parseJsonc(fs.readFileSync(stashFile, "utf8")) || {};
-    }
-    const key = `${pathKey(filePath)}::${serverName}`;
-    stash[key] = {
+    if (existsFile(stashFile)) stash = parseJsonc(fs.readFileSync(stashFile, "utf8")) || {};
+    stash[`${pathKey(filePath)}::${serverName}`] = {
       updatedAt: new Date().toISOString(),
       filePath,
       serverName,
@@ -951,95 +945,75 @@ function saveMcpBackupSnapshot(filePath, serverName, configObj) {
     };
     writeJsonAtomic(stashFile, stash);
   } catch {
-    // 备份失败不影响主配置写入
+    // 忽略
   }
 }
 
 async function handleToggleMcp(id, enabled, scope) {
-  if (mcpRegistry.size === 0) {
-    await scanAll({ scope });
-  }
+  if (mcpRegistry.size === 0) await scanAll({ scope });
   const entry = mcpRegistry.get(id);
   if (!entry) {
-    const state = await scanAll({ scope });
-    return { ok: false, error: "未找到该独立 MCP 配置，已自动刷新列表。", state };
+    return { ok: false, error: "未找到该独立 MCP 配置，已自动刷新。", state: await scanAll({ scope }) };
   }
 
   try {
     const configDoc = readMcpConfigFile(entry.filePath);
     if (!configDoc || !configDoc.mcpServers || !configDoc.mcpServers[entry.serverName]) {
-      const state = await scanAll({ scope });
-      return { ok: false, error: "配置文件中已不存在该 MCP 项。", state };
+      return { ok: false, error: "配置文件中已不存在该 MCP 项。", state: await scanAll({ scope }) };
     }
 
     const serverCfg = configDoc.mcpServers[entry.serverName];
     saveMcpBackupSnapshot(entry.filePath, entry.serverName, serverCfg);
-
     if (enabled) delete serverCfg.disabled;
     else serverCfg.disabled = true;
 
     writeJsonAtomic(entry.filePath, configDoc);
-    const state = await scanAll({ scope });
-    return { ok: true, state };
+    return { ok: true, state: await scanAll({ scope }) };
   } catch (err) {
-    const state = await scanAll({ scope });
-    return { ok: false, error: `写入 MCP 配置失败：${err.message}`, state };
+    return { ok: false, error: `写入 MCP 配置失败：${err.message}`, state: await scanAll({ scope }) };
   }
 }
 
 async function handleToggleGlobalPlugin(pluginName, enabled) {
   if (!pluginName || pluginName === SELF_PLUGIN_NAME) {
-    const state = await scanAll({ scope: "global" });
-    return { ok: false, error: "不支持切换此插件。", state };
+    return { ok: false, error: "不支持切换此插件。", state: await scanAll({ scope: "global" }) };
   }
 
   const subcmd = enabled ? "enable" : "disable";
   const res = await runAgy(["plugin", subcmd, pluginName], 10000);
-  const state = await scanAll({ scope: "global" });
+  invalidateCatalogCache();
+  const state = await scanAll({ scope: "global", forceRefresh: true });
 
   if (!res.ok) {
     if (res.code === "ENOENT") {
-      return {
-        ok: false,
-        error: "未检测到 agy CLI，请确认已加入系统 PATH 后重试。",
-        state,
-      };
+      return { ok: false, error: "未检测到 agy CLI，请确认已加入系统 PATH。", state };
     }
     const detail = (res.stderr || res.stdout || res.message || "").trim();
-    return {
-      ok: false,
-      error: `切换插件失败${detail ? `：${detail}` : ""}`,
-      state,
-    };
+    return { ok: false, error: `切换插件失败${detail ? `：${detail}` : ""}`, state };
   }
-
   return { ok: true, state };
 }
 
 async function handleDisableAllGlobalPlugins() {
-  const plugins = await scanGlobalPluginCatalog();
+  const plugins = await scanGlobalPluginCatalog({ forceRefresh: true });
   const enabledList = plugins.filter((p) => p.enabled);
+  const failedNames = [];
 
-  for (const p of enabledList) {
-    const res = await runAgy(["plugin", "disable", p.name], 10000);
-    if (!res.ok && res.code === "ENOENT") {
-      const state = await scanAll({ scope: "global" });
-      return {
-        ok: false,
-        error: "未检测到 agy CLI，请确认已加入系统 PATH 后重试。",
-        state,
-      };
-    }
+  await Promise.all(
+    enabledList.map(async (p) => {
+      const res = await runAgy(["plugin", "disable", p.name], 10000);
+      if (!res.ok) failedNames.push(p.name);
+    })
+  );
+
+  invalidateCatalogCache();
+  const state = await scanAll({ scope: "global", forceRefresh: true });
+  if (failedNames.length > 0) {
+    return { ok: false, error: `部分内置插件需在插件页手动关闭：${failedNames.join("、")}`, state };
   }
-
-  const state = await scanAll({ scope: "global" });
   return { ok: true, state };
 }
 
-/**
- * 项目级插件开关：直接写入/移除 <项目目录>/.agents/plugins/ws-<pluginName>/
- * 使用 ws- 前缀目录名，使 Antigravity 在全局关闭该插件时，仍能在此项目内正常启用该插件。
- */
 function copyPluginDirClean(srcDir, destDir) {
   fs.mkdirSync(path.dirname(destDir), { recursive: true });
   const tmpDir = `${destDir}.tmp.${process.pid}.${Date.now()}`;
@@ -1048,13 +1022,10 @@ function copyPluginDirClean(srcDir, destDir) {
     preserveTimestamps: true,
     filter: (src) => {
       const base = path.basename(src);
-      if (base === ".git" || base.endsWith(".install.lock")) return false;
-      return true;
+      return base !== ".git" && !base.endsWith(".install.lock");
     },
   });
-  if (fs.existsSync(destDir)) {
-    fs.rmSync(destDir, { recursive: true, force: true });
-  }
+  if (fs.existsSync(destDir)) fs.rmSync(destDir, { recursive: true, force: true });
   fs.renameSync(tmpDir, destDir);
 }
 
@@ -1064,14 +1035,12 @@ async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
 
   const project = projectRegistry.get(projectId);
   if (!project || !existsDir(project.path)) {
-    const state = await scanAll({ scope: "global" });
-    return { ok: false, error: "未找到该项目目录，已自动刷新。", state };
+    return { ok: false, error: "未找到该项目目录，已自动刷新。", state: await scanAll({ scope: "global" }) };
   }
 
   const pluginInfo = globalPluginRegistry.get(pluginName);
   if (!pluginInfo || pluginName === SELF_PLUGIN_NAME) {
-    const state = await scanAll({ scope: projectId });
-    return { ok: false, error: "未找到该插件。", state };
+    return { ok: false, error: "未找到该插件。", state: await scanAll({ scope: projectId }) };
   }
 
   const pluginsDir = path.join(project.path, ".agents", "plugins");
@@ -1081,34 +1050,23 @@ async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
   try {
     if (enabled) {
       if (!pluginInfo.sourcePath || !existsDir(pluginInfo.sourcePath)) {
-        const state = await scanAll({ scope: projectId });
-        return { ok: false, error: `未找到插件 ${pluginName} 的本地源目录。`, state };
+        return { ok: false, error: `未找到插件 ${pluginName} 的本地源目录。`, state: await scanAll({ scope: projectId }) };
       }
-      // 如果旧的无前缀目录存在，先移除以避免被全局禁用状态覆盖
-      if (existsDir(plainDestDir)) {
-        fs.rmSync(plainDestDir, { recursive: true, force: true });
-      }
+      if (existsDir(plainDestDir)) fs.rmSync(plainDestDir, { recursive: true, force: true });
       copyPluginDirClean(pluginInfo.sourcePath, wsDestDir);
     } else {
-      if (fs.existsSync(wsDestDir)) {
-        fs.rmSync(wsDestDir, { recursive: true, force: true });
-      }
+      if (fs.existsSync(wsDestDir)) fs.rmSync(wsDestDir, { recursive: true, force: true });
       if (fs.existsSync(plainDestDir)) {
-        // 对非 ws- 前缀的项目内目录，若全局有同名源则安全移除，否则无损移至 plugins-disabled
         if (pluginInfo.sourcePath && existsDir(pluginInfo.sourcePath)) {
           fs.rmSync(plainDestDir, { recursive: true, force: true });
         } else {
-          const disabledDir = path.join(project.path, ".agents", "plugins-disabled", pluginName);
-          moveDirectoryLossless(plainDestDir, disabledDir);
+          moveDirectoryLossless(plainDestDir, path.join(project.path, ".agents", "plugins-disabled", pluginName));
         }
       }
     }
-
-    const state = await scanAll({ scope: projectId });
-    return { ok: true, state };
+    return { ok: true, state: await scanAll({ scope: projectId }) };
   } catch (err) {
-    const state = await scanAll({ scope: projectId });
-    return { ok: false, error: `写入项目插件失败：${err.message}`, state };
+    return { ok: false, error: `写入项目插件失败：${err.message}`, state: await scanAll({ scope: projectId }) };
   }
 }
 
@@ -1118,15 +1076,13 @@ async function handleDisableAllProjectPlugins(projectId) {
 
   const project = projectRegistry.get(projectId);
   if (!project || !existsDir(project.path)) {
-    const state = await scanAll({ scope: "global" });
-    return { ok: false, error: "未找到该项目目录，已自动刷新。", state };
+    return { ok: false, error: "未找到该项目目录，已自动刷新。", state: await scanAll({ scope: "global" }) };
   }
 
   const pluginsDir = path.join(project.path, ".agents", "plugins");
   try {
     if (existsDir(pluginsDir)) {
-      const entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
-      for (const ent of entries) {
+      for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
         if (!ent.isDirectory()) continue;
         const fullPath = path.join(pluginsDir, ent.name);
         if (ent.name.startsWith(WS_PLUGIN_PREFIX) || globalPluginRegistry.has(ent.name)) {
@@ -1134,11 +1090,9 @@ async function handleDisableAllProjectPlugins(projectId) {
         }
       }
     }
-    const state = await scanAll({ scope: projectId });
-    return { ok: true, state };
+    return { ok: true, state: await scanAll({ scope: projectId }) };
   } catch (err) {
-    const state = await scanAll({ scope: projectId });
-    return { ok: false, error: `清空项目插件失败：${err.message}`, state };
+    return { ok: false, error: `清空项目插件失败：${err.message}`, state: await scanAll({ scope: projectId }) };
   }
 }
 
@@ -1149,16 +1103,9 @@ const TOOLS = [
     name: "open_panel",
     title: "快捷开关",
     description: "打开本地插件、Skills 与 MCP 快捷开关面板。",
-    inputSchema: {
-      type: "object",
-      properties: {},
-      additionalProperties: false,
-    },
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
     _meta: {
-      ui: {
-        resourceUri: APP_URI,
-        visibility: ["app"],
-      },
+      ui: { resourceUri: APP_URI, visibility: ["app"] },
       "com.google.antigravity/ui": {
         entrypoints: [
           { type: "aux_pane", title: "快捷开关" },
@@ -1175,14 +1122,11 @@ const TOOLS = [
       type: "object",
       properties: {
         scope: { type: "string" },
+        forceRefresh: { type: "boolean" },
       },
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "toggle_plugin",
@@ -1190,18 +1134,11 @@ const TOOLS = [
     description: "调用 agy plugin enable/disable 切换全局插件状态。",
     inputSchema: {
       type: "object",
-      properties: {
-        pluginName: { type: "string" },
-        enabled: { type: "boolean" },
-      },
+      properties: { pluginName: { type: "string" }, enabled: { type: "boolean" } },
       required: ["pluginName", "enabled"],
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "toggle_project_plugin",
@@ -1217,11 +1154,7 @@ const TOOLS = [
       required: ["projectId", "pluginName", "enabled"],
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "disable_all_plugins",
@@ -1229,16 +1162,10 @@ const TOOLS = [
     description: "一键关闭当前视图（全局或指定项目）下的全部插件。",
     inputSchema: {
       type: "object",
-      properties: {
-        scope: { type: "string" },
-      },
+      properties: { scope: { type: "string" } },
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "toggle_skill",
@@ -1246,19 +1173,11 @@ const TOOLS = [
     description: "在 skills/ 与同级 skills-disabled/ 之间无损移动目录。",
     inputSchema: {
       type: "object",
-      properties: {
-        id: { type: "string" },
-        enabled: { type: "boolean" },
-        scope: { type: "string" },
-      },
+      properties: { id: { type: "string" }, enabled: { type: "boolean" }, scope: { type: "string" } },
       required: ["id", "enabled"],
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
   {
     name: "toggle_mcp",
@@ -1266,25 +1185,22 @@ const TOOLS = [
     description: "无损切换 mcp_config.json 中对应服务的 disabled 字段。",
     inputSchema: {
       type: "object",
-      properties: {
-        id: { type: "string" },
-        enabled: { type: "boolean" },
-        scope: { type: "string" },
-      },
+      properties: { id: { type: "string" }, enabled: { type: "boolean" }, scope: { type: "string" } },
       required: ["id", "enabled"],
       additionalProperties: false,
     },
-    _meta: {
-      ui: {
-        visibility: ["app"],
-      },
-    },
+    _meta: { ui: { visibility: ["app"] } },
   },
 ];
 
 function readAppHtml() {
-  const htmlPath = process.env.QUICK_TOGGLE_APP_HTML || path.join(PLUGIN_ROOT, "assets", "app.html");
-  return fs.readFileSync(htmlPath, "utf8");
+  if (process.env.QUICK_TOGGLE_APP_HTML) {
+    return fs.readFileSync(process.env.QUICK_TOGGLE_APP_HTML, "utf8");
+  }
+  if (!cachedHtml) {
+    cachedHtml = fs.readFileSync(path.join(PLUGIN_ROOT, "assets", "app.html"), "utf8");
+  }
+  return cachedHtml;
 }
 
 // -------------------- 请求分发 --------------------
@@ -1305,11 +1221,15 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: {
-          name: SELF_PLUGIN_NAME,
-          version: "1.2.0",
-        },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.3.0" },
       });
+      // 后台预热插件目录缓存与 HTML，首次打开侧边栏即可秒出
+      void scanGlobalPluginCatalog({ forceRefresh: true }).catch(() => {});
+      try {
+        readAppHtml();
+      } catch {
+        // 忽略
+      }
       return;
     }
 
@@ -1331,11 +1251,7 @@ async function handleRequest(msg) {
             name: "快捷开关",
             description: "本地插件、Skills 与 MCP 极简开关面板",
             mimeType: APP_MIME,
-            _meta: {
-              ui: {
-                prefersBorder: false,
-              },
-            },
+            _meta: { ui: { prefersBorder: false } },
           },
         ],
       });
@@ -1343,24 +1259,18 @@ async function handleRequest(msg) {
     }
 
     case "resources/read": {
-      const uri = params?.uri;
-      if (uri !== APP_URI) {
-        sendError(id, -32602, `未知资源：${uri}`);
+      if (params?.uri !== APP_URI) {
+        sendError(id, -32602, `未知资源：${params?.uri}`);
         return;
       }
       try {
-        const html = readAppHtml();
         sendResult(id, {
           contents: [
             {
               uri: APP_URI,
               mimeType: APP_MIME,
-              text: html,
-              _meta: {
-                ui: {
-                  prefersBorder: false,
-                },
-              },
+              text: readAppHtml(),
+              _meta: { ui: { prefersBorder: false } },
             },
           ],
         });
@@ -1375,18 +1285,19 @@ async function handleRequest(msg) {
       const args = params?.arguments || {};
       try {
         if (name === "open_panel") {
-          const state = await scanAll({ scope: "" });
+          const state = await scanAll({ scope: "", forceRefresh: false });
           sendResult(id, {
-            content: [{ type: "text", text: "已加载快捷开关数据" }],
+            content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
           });
           return;
         }
         if (name === "list_items") {
           const scope = typeof args.scope === "string" ? args.scope : "";
-          const state = await scanAll({ scope });
+          const forceRefresh = Boolean(args.forceRefresh);
+          const state = await scanAll({ scope, forceRefresh });
           sendResult(id, {
-            content: [{ type: "text", text: "已刷新状态" }],
+            content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
           });
           return;
@@ -1394,7 +1305,7 @@ async function handleRequest(msg) {
         if (name === "toggle_plugin") {
           const result = await handleToggleGlobalPlugin(String(args.pluginName || ""), Boolean(args.enabled));
           sendResult(id, {
-            content: [{ type: "text", text: result.ok ? "已切换" : result.error || "切换失败" }],
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
           });
           return;
@@ -1406,7 +1317,7 @@ async function handleRequest(msg) {
             Boolean(args.enabled)
           );
           sendResult(id, {
-            content: [{ type: "text", text: result.ok ? "已写入项目插件" : result.error || "切换失败" }],
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
           });
           return;
@@ -1418,7 +1329,7 @@ async function handleRequest(msg) {
               ? await handleDisableAllGlobalPlugins()
               : await handleDisableAllProjectPlugins(scope);
           sendResult(id, {
-            content: [{ type: "text", text: result.ok ? "已全部关闭" : result.error || "操作失败" }],
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "操作失败" }],
             structuredContent: result,
           });
           return;
@@ -1427,7 +1338,7 @@ async function handleRequest(msg) {
           const scope = typeof args.scope === "string" ? args.scope : "global";
           const result = await handleToggleSkill(String(args.id || ""), Boolean(args.enabled), scope);
           sendResult(id, {
-            content: [{ type: "text", text: result.ok ? "已切换" : result.error || "切换失败" }],
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
           });
           return;
@@ -1436,7 +1347,7 @@ async function handleRequest(msg) {
           const scope = typeof args.scope === "string" ? args.scope : "global";
           const result = await handleToggleMcp(String(args.id || ""), Boolean(args.enabled), scope);
           sendResult(id, {
-            content: [{ type: "text", text: result.ok ? "已切换" : result.error || "切换失败" }],
+            content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
           });
           return;
@@ -1460,7 +1371,7 @@ async function handleRequest(msg) {
 
 function handleNotification(msg) {
   if (msg.method === "notifications/initialized") {
-    void refreshClientRoots();
+    void refreshClientRootsAsync();
   }
 }
 
