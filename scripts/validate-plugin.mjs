@@ -176,9 +176,19 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.ok(readRes.contents[0].text.includes("已启用") || readRes.contents[0].text.includes("正在扫描"));
     console.log("[PASS] UI 资源 MIME 与内容校验通过");
 
-    // 校验扫描结果
+    // 校验扫描结果（插件已统一整合，不重复展开到独立 Skills / MCP）
     const listRes = await client.request("tools/call", { name: "list_items", arguments: {} });
     const state1 = listRes.structuredContent.state;
+    assert.ok(Array.isArray(state1.plugins), "应返回整合后的 plugins 列表");
+    assert.ok(state1.project && state1.project.name === "sample-project", "应正确识别当前项目名称");
+    assert.ok(
+      state1.skills.every((s) => s.kind === "standalone"),
+      "独立 Skills 列表不应混入插件自带的 Skill"
+    );
+    assert.ok(
+      state1.mcps.every((m) => m.kind === "standalone"),
+      "独立 MCP 列表不应混入插件自带的 MCP"
+    );
     const demoSkill = state1.skills.find((s) => s.name === "demo-skill" && s.source === "project");
     const demoMcp = state1.mcps.find((m) => m.name === "demo-mcp" && m.source === "project");
     assert.ok(demoSkill && demoSkill.enabled === true && demoSkill.sourceLabel === "当前项目");

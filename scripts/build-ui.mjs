@@ -19,7 +19,6 @@ const bundled = await esbuild.build({
 });
 
 const jsCode = bundled.outputFiles[0].text;
-// 防止内联脚本中出现 </script> 提前闭合标签
 const safeJs = jsCode.replace(/<\/script>/gi, "<\\/script>");
 
 const html = `<!doctype html>
@@ -43,18 +42,33 @@ const html = `<!doctype html>
       </button>
     </header>
 
-    <section class="section-card" aria-label="Skills 列表">
-      <h2 class="section-title">Skills</h2>
-      <div id="skills-list" class="item-list">
+    <div id="project-bar" class="project-bar hidden">
+      <span id="project-name" class="project-name"></span>
+      <span id="project-badge" class="project-badge"></span>
+    </div>
+
+    <section class="section-card" aria-label="插件列表">
+      <div class="section-header">
+        <h2 class="section-title">插件</h2>
+        <button id="disable-all-btn" class="section-action" type="button" disabled>全部关闭</button>
+      </div>
+      <div id="plugins-list" class="item-list">
         <div class="empty-hint">加载中…</div>
       </div>
     </section>
 
-    <section class="section-card" aria-label="MCP 列表">
-      <h2 class="section-title">MCP</h2>
-      <div id="mcps-list" class="item-list">
-        <div class="empty-hint">加载中…</div>
+    <section id="skills-section" class="section-card hidden" aria-label="独立 Skills 列表">
+      <div class="section-header">
+        <h2 class="section-title">独立 Skills</h2>
       </div>
+      <div id="skills-list" class="item-list"></div>
+    </section>
+
+    <section id="mcps-section" class="section-card hidden" aria-label="独立 MCP 列表">
+      <div class="section-header">
+        <h2 class="section-title">独立 MCP</h2>
+      </div>
+      <div id="mcps-list" class="item-list"></div>
     </section>
   </main>
 

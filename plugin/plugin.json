@@ -1,7 +1,7 @@
 {
   "name": "quick-toggle",
   "displayName": "快捷开关",
-  "version": "1.0.0",
-  "description": "极简、纯中文、零 token 占用的本地 Skills 与 MCP 快捷开关侧边栏插件。",
+  "version": "1.1.0",
+  "description": "极简、纯中文、零 token 占用的本地插件、Skills 与 MCP 快捷开关侧边栏，支持按项目自动记忆插件开关。",
   "logo": "assets/logo.svg"
 }

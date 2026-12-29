@@ -4,11 +4,18 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "quick-toggle", version: "1.0.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.1.0" }, {});
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
+const projectBarEl = document.getElementById("project-bar");
+const projectNameEl = document.getElementById("project-name");
+const projectBadgeEl = document.getElementById("project-badge");
+const pluginsListEl = document.getElementById("plugins-list");
+const disableAllBtn = document.getElementById("disable-all-btn");
+const skillsSectionEl = document.getElementById("skills-section");
 const skillsListEl = document.getElementById("skills-list");
+const mcpsSectionEl = document.getElementById("mcps-section");
 const mcpsListEl = document.getElementById("mcps-list");
 const toastEl = document.getElementById("toast");
 
@@ -17,14 +24,15 @@ let isLoading = false;
 let toastTimer = null;
 let initialDataReceived = false;
 
-function showToast(message) {
+function showToast(message, isInfo = false) {
   if (!message) return;
   toastEl.textContent = message;
+  toastEl.classList.toggle("info", isInfo);
   toastEl.classList.add("visible");
   if (toastTimer) clearTimeout(toastTimer);
   toastTimer = setTimeout(() => {
     toastEl.classList.remove("visible");
-  }, 4200);
+  }, 3600);
 }
 
 function setRefreshing(loading) {
@@ -81,11 +89,11 @@ function createItemRow(item, category) {
 
     try {
       let result;
-      if (item.kind === "plugin") {
+      if (category === "plugin") {
         result = await app.callServerTool({
           name: "toggle_plugin",
           arguments: {
-            pluginName: item.pluginName,
+            pluginName: item.pluginName || item.name,
             enabled: nextEnabled,
           },
         });
@@ -114,10 +122,10 @@ function createItemRow(item, category) {
         await refreshList();
       }
       if (payload && payload.ok === false && payload.error) {
-        showToast(payload.error);
+        showToast(payload.error, false);
       }
     } catch (err) {
-      showToast(`操作失败：${err?.message || "未知错误"}`);
+      showToast(`操作失败：${err?.message || "未知错误"}`, false);
       await refreshList();
     }
   });
@@ -130,10 +138,12 @@ function createItemRow(item, category) {
 function renderList(container, items, category, emptyText) {
   container.replaceChildren();
   if (!items || items.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "empty-hint";
-    empty.textContent = emptyText;
-    container.appendChild(empty);
+    if (emptyText) {
+      const empty = document.createElement("div");
+      empty.className = "empty-hint";
+      empty.textContent = emptyText;
+      container.appendChild(empty);
+    }
     return;
   }
   const frag = document.createDocumentFragment();
@@ -148,12 +158,37 @@ function renderState(state) {
   currentState = state;
   initialDataReceived = true;
 
+  const pCount = state.summary?.enabledPlugins ?? 0;
   const sCount = state.summary?.enabledSkills ?? 0;
   const mCount = state.summary?.enabledMcps ?? 0;
-  summaryEl.textContent = `已启用：${sCount} 个 Skill · ${mCount} 个 MCP`;
+  summaryEl.textContent = `已启用：${pCount} 个插件 · ${sCount} 个 Skill · ${mCount} 个 MCP`;
 
-  renderList(skillsListEl, state.skills, "skill", "暂无可管理的 Skill");
-  renderList(mcpsListEl, state.mcps, "mcp", "暂无可管理的 MCP");
+  if (state.project) {
+    projectNameEl.textContent = `项目：${state.project.name}`;
+    projectBadgeEl.textContent = state.project.hasProfile ? "已自动记忆" : "按项目记忆";
+    projectBarEl.classList.remove("hidden");
+  } else {
+    projectBarEl.classList.add("hidden");
+  }
+
+  renderList(pluginsListEl, state.plugins, "plugin", "暂无已安装插件");
+  disableAllBtn.disabled = pCount === 0;
+
+  const hasSkills = Array.isArray(state.skills) && state.skills.length > 0;
+  skillsSectionEl.classList.toggle("hidden", !hasSkills);
+  if (hasSkills) {
+    renderList(skillsListEl, state.skills, "skill", "");
+  }
+
+  const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
+  mcpsSectionEl.classList.toggle("hidden", !hasMcps);
+  if (hasMcps) {
+    renderList(mcpsListEl, state.mcps, "mcp", "");
+  }
+
+  if (state.notice) {
+    showToast(state.notice, true);
+  }
 }
 
 async function refreshList() {
@@ -168,7 +203,7 @@ async function refreshList() {
       renderState(result.structuredContent.state);
     }
   } catch (err) {
-    showToast(`刷新失败：${err?.message || "请重试"}`);
+    showToast(`刷新失败：${err?.message || "请重试"}`, false);
   } finally {
     setRefreshing(false);
   }
@@ -178,7 +213,29 @@ refreshBtn.addEventListener("click", () => {
   void refreshList();
 });
 
-// 先注册所有回调再 connect，避免遗漏宿主通知
+disableAllBtn.addEventListener("click", async () => {
+  if (disableAllBtn.disabled) return;
+  disableAllBtn.disabled = true;
+  try {
+    const result = await app.callServerTool({
+      name: "disable_all_plugins",
+      arguments: {},
+    });
+    const payload = result?.structuredContent;
+    if (payload?.state) {
+      renderState(payload.state);
+    }
+    if (payload?.ok === false && payload?.error) {
+      showToast(payload.error, false);
+    } else {
+      showToast("已关闭全部插件", true);
+    }
+  } catch (err) {
+    showToast(`操作失败：${err?.message || "未知错误"}`, false);
+    await refreshList();
+  }
+});
+
 app.ontoolinput = () => {
   if (!currentState) {
     summaryEl.textContent = "正在扫描…";
@@ -199,7 +256,6 @@ async function init() {
   await app.connect();
   applyTheme(app.getHostContext());
 
-  // 若打开视图后未收到初始 toolresult，则主动拉取一次
   setTimeout(() => {
     if (!initialDataReceived) {
       void refreshList();
@@ -209,5 +265,5 @@ async function init() {
 
 init().catch((err) => {
   summaryEl.textContent = "初始化失败";
-  showToast(err?.message || "无法连接宿主");
+  showToast(err?.message || "无法连接宿主", false);
 });

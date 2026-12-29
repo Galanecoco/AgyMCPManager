@@ -3,7 +3,8 @@
  * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server
  * - 全部工具均设置 _meta.ui.visibility = ["app"]，零 token 占用
  * - 仅注册 aux_pane 与 global 侧边栏入口
- * - 无损开关本地 Skills / MCP 及已安装插件
+ * - 统一按插件维度开关（整合插件内所有 Skills 与 MCP），同时无损管理散装独立 Skills / MCP
+ * - 支持按项目自动记忆并恢复插件启用方案
  */
 
 import fs from "node:fs";
@@ -21,7 +22,6 @@ const SELF_PLUGIN_NAME = "quick-toggle";
 const APP_URI = "ui://quick-toggle/app.html";
 const APP_MIME = "text/html;profile=mcp-app";
 
-// 解析命令行参数 (--data-dir=...)
 function parseArgs(argv) {
   let dataDir = "";
   for (const arg of argv.slice(2)) {
@@ -36,15 +36,17 @@ function parseArgs(argv) {
 }
 
 const { dataDir: PLUGIN_DATA } = parseArgs(process.argv);
+const PROFILES_FILE = path.join(PLUGIN_DATA, "project-profiles.json");
 
 // 运行时状态
 let clientRoots = [];
 let clientSupportsRoots = false;
 let nextOutboundId = 1;
 const pendingOutbound = new Map();
-// 服务端维护当前可操作项映射，防止前端传入任意路径
 let skillRegistry = new Map();
 let mcpRegistry = new Map();
+let cachedAgyBin = null;
+let lastAppliedProjectKey = null;
 
 // -------------------- JSON-RPC 2.0 传输层 --------------------
 
@@ -83,11 +85,7 @@ async function refreshClientRoots() {
       for (const r of res.roots) {
         if (!r || typeof r.uri !== "string") continue;
         try {
-          if (r.uri.startsWith("file://")) {
-            parsed.push(fileURLToPath(r.uri));
-          } else {
-            parsed.push(r.uri);
-          }
+          parsed.push(r.uri.startsWith("file://") ? fileURLToPath(r.uri) : r.uri);
         } catch {
           // 忽略无法解析的 URI
         }
@@ -99,7 +97,7 @@ async function refreshClientRoots() {
   }
 }
 
-// -------------------- 工具函数 --------------------
+// -------------------- 基础工具函数 --------------------
 
 function normalizePath(p) {
   if (!p) return "";
@@ -131,9 +129,6 @@ function existsFile(p) {
   }
 }
 
-/**
- * 解析 JSON / JSONC（支持注释和尾逗号，空文件返回 {}）
- */
 function parseJsonc(raw) {
   if (!raw || !raw.trim()) return {};
   let out = "";
@@ -162,13 +157,9 @@ function parseJsonc(raw) {
     }
     if (inString) {
       out += ch;
-      if (escape) {
-        escape = false;
-      } else if (ch === "\\") {
-        escape = true;
-      } else if (ch === '"') {
-        inString = false;
-      }
+      if (escape) escape = false;
+      else if (ch === "\\") escape = true;
+      else if (ch === '"') inString = false;
       continue;
     }
     if (ch === '"') {
@@ -193,9 +184,6 @@ function parseJsonc(raw) {
   return JSON.parse(withoutTrailingCommas);
 }
 
-/**
- * 原子写入 JSON，避免中途崩溃损坏配置文件
- */
 function writeJsonAtomic(filePath, data) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
@@ -223,7 +211,7 @@ function readSkillDisplayName(skillDir, fallbackName) {
   return fallbackName;
 }
 
-function execCommand(command, args, timeoutMs = 6000) {
+function execCommand(command, args, timeoutMs = 8000) {
   return new Promise((resolve) => {
     execFile(
       command,
@@ -254,6 +242,41 @@ function execCommand(command, args, timeoutMs = 6000) {
   });
 }
 
+/**
+ * 解析 agy 可执行文件：优先使用 PATH 中的 agy；
+ * 在 Windows 上若宿主进程尚未重启而继承了旧 PATH，自动探测常见安装位置。
+ */
+function resolveAgyCandidates() {
+  if (cachedAgyBin) return [cachedAgyBin];
+  const list = ["agy"];
+  if (process.platform === "win32") {
+    const localAppData = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+    const extras = [
+      path.join(localAppData, "agy", "bin", "agy.exe"),
+      path.join(os.homedir(), ".local", "bin", "agy.exe"),
+      path.join(localAppData, "Programs", "Antigravity", "bin", "agy.exe"),
+    ];
+    for (const p of extras) {
+      if (existsFile(p)) list.push(p);
+    }
+  }
+  return list;
+}
+
+async function runAgy(args, timeoutMs = 10000) {
+  const candidates = resolveAgyCandidates();
+  let lastRes = null;
+  for (const bin of candidates) {
+    const res = await execCommand(bin, args, timeoutMs);
+    if (res.ok || res.code !== "ENOENT") {
+      cachedAgyBin = bin;
+      return res;
+    }
+    lastRes = res;
+  }
+  return lastRes || { ok: false, code: "ENOENT", message: "agy not found", stdout: "", stderr: "" };
+}
+
 // -------------------- 工作区探测 --------------------
 
 function detectProjectRoots() {
@@ -265,7 +288,6 @@ function detectProjectRoots() {
   for (const r of clientRoots) {
     if (r) candidates.push(r);
   }
-
   for (const envKey of ["ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER", "WORKSPACE_ROOT"]) {
     if (process.env[envKey]) candidates.push(process.env[envKey]);
   }
@@ -296,7 +318,80 @@ function detectProjectRoots() {
   return unique;
 }
 
-// -------------------- 独立 Skills 扫描 --------------------
+// -------------------- 按项目记忆方案 --------------------
+
+function loadProjectProfiles() {
+  if (!existsFile(PROFILES_FILE)) return { projects: {} };
+  try {
+    const parsed = parseJsonc(fs.readFileSync(PROFILES_FILE, "utf8"));
+    if (parsed && typeof parsed.projects === "object" && parsed.projects !== null) {
+      return parsed;
+    }
+  } catch {
+    // 忽略损坏文件
+  }
+  return { projects: {} };
+}
+
+function saveProjectProfile(projectPath, enabledPlugins) {
+  if (!projectPath) return;
+  const store = loadProjectProfiles();
+  const key = pathKey(projectPath);
+  const uniqueNames = [...new Set(enabledPlugins.filter((n) => n && n !== SELF_PLUGIN_NAME))].sort();
+  store.projects[key] = {
+    path: projectPath,
+    name: path.basename(projectPath) || projectPath,
+    enabledPlugins: uniqueNames,
+    updatedAt: new Date().toISOString(),
+  };
+  writeJsonAtomic(PROFILES_FILE, store);
+}
+
+function getProjectProfile(projectPath) {
+  if (!projectPath) return null;
+  const store = loadProjectProfiles();
+  return store.projects[pathKey(projectPath)] || null;
+}
+
+/**
+ * 进入已有记忆方案的项目时，自动同步各插件的开关状态
+ */
+async function syncProjectProfileIfNeeded(activeProject, plugins) {
+  if (!activeProject) {
+    lastAppliedProjectKey = null;
+    return null;
+  }
+  const key = pathKey(activeProject);
+  if (lastAppliedProjectKey === key) return null;
+
+  const profile = getProjectProfile(activeProject);
+  lastAppliedProjectKey = key;
+  if (!profile || !Array.isArray(profile.enabledPlugins)) {
+    return null;
+  }
+
+  const targetSet = new Set(profile.enabledPlugins);
+  let changed = 0;
+
+  for (const p of plugins) {
+    const shouldEnable = targetSet.has(p.name);
+    if (p.enabled !== shouldEnable) {
+      const subcmd = shouldEnable ? "enable" : "disable";
+      const res = await runAgy(["plugin", subcmd, p.name], 10000);
+      if (res.ok) {
+        p.enabled = shouldEnable;
+        changed++;
+      }
+    }
+  }
+
+  if (changed > 0) {
+    return `已自动恢复「${path.basename(activeProject)}」项目记忆方案`;
+  }
+  return null;
+}
+
+// -------------------- 独立 Skills 扫描（不含插件自带） --------------------
 
 function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs }) {
   const results = [];
@@ -395,7 +490,7 @@ function scanStandaloneSkills(projectRoots) {
   return list;
 }
 
-// -------------------- 独立 MCP 扫描 --------------------
+// -------------------- 独立 MCP 扫描（不含插件自带） --------------------
 
 function readMcpConfigFile(filePath) {
   if (!existsFile(filePath)) return null;
@@ -467,7 +562,14 @@ function scanStandaloneMcps(projectRoots) {
   return list;
 }
 
-// -------------------- 插件扫描（agy CLI -> Language Server -> 磁盘兜底） --------------------
+// -------------------- 插件扫描（统一按插件整合） --------------------
+
+function buildPluginBadgeLabel(skillCount, mcpCount) {
+  const parts = [];
+  if (skillCount > 0) parts.push(`${skillCount} Skill`);
+  if (mcpCount > 0) parts.push(`${mcpCount} MCP`);
+  return parts.length > 0 ? parts.join(" · ") : "插件";
+}
 
 function normalizePluginRecord(raw) {
   if (!raw || typeof raw !== "object") return null;
@@ -483,72 +585,55 @@ function normalizePluginRecord(raw) {
     enabled = raw.status.toLowerCase() !== "disabled";
   }
 
-  const skills = [];
+  let skillCount = 0;
   if (Array.isArray(raw.skills)) {
-    for (const s of raw.skills) {
-      if (typeof s === "string" && s.trim()) {
-        skills.push(s.trim());
-      } else if (s && typeof s === "object" && s.name) {
-        skills.push(String(s.name));
-      }
-    }
+    skillCount = raw.skills.filter(Boolean).length;
   }
 
-  const mcps = [];
-  const rawMcps = raw.mcpServers || raw.mcps || raw.mcp || [];
+  let mcpCount = 0;
+  const rawMcps = raw.mcpServers || raw.mcps || raw.mcp;
   if (Array.isArray(rawMcps)) {
-    for (const m of rawMcps) {
-      if (typeof m === "string" && m.trim()) {
-        mcps.push(m.trim());
-      } else if (m && typeof m === "object") {
-        const mName = m.serverName || m.name || m.id;
-        if (mName) mcps.push(String(mName));
-      }
-    }
+    mcpCount = rawMcps.filter(Boolean).length;
   } else if (rawMcps && typeof rawMcps === "object") {
-    for (const mName of Object.keys(rawMcps)) {
-      mcps.push(mName);
-    }
+    mcpCount = Object.keys(rawMcps).length;
   }
 
-  // 如果 agy list 输出中没有展开 skills / mcps，但提供了 path，则从磁盘补齐名称
   if (raw.path && existsDir(raw.path)) {
-    if (skills.length === 0) {
+    if (skillCount === 0) {
       const pSkillsDir = path.join(raw.path, "skills");
       if (existsDir(pSkillsDir)) {
         try {
-          for (const ent of fs.readdirSync(pSkillsDir, { withFileTypes: true })) {
-            if (!ent.name.startsWith(".") && ent.isDirectory()) {
-              skills.push(readSkillDisplayName(path.join(pSkillsDir, ent.name), ent.name));
-            }
-          }
+          skillCount = fs
+            .readdirSync(pSkillsDir, { withFileTypes: true })
+            .filter((ent) => !ent.name.startsWith(".") && ent.isDirectory()).length;
         } catch {
           // 忽略
         }
       }
     }
-    if (mcps.length === 0) {
-      const pMcpFile = path.join(raw.path, "mcp_config.json");
-      const cfg = readMcpConfigFile(pMcpFile);
+    if (mcpCount === 0) {
+      const cfg = readMcpConfigFile(path.join(raw.path, "mcp_config.json"));
       if (cfg && cfg.mcpServers && typeof cfg.mcpServers === "object") {
-        for (const mName of Object.keys(cfg.mcpServers)) {
-          mcps.push(mName);
-        }
+        mcpCount = Object.keys(cfg.mcpServers).length;
       }
     }
   }
 
   return {
+    id: `plugin:${name}`,
     name,
+    pluginName: name,
     enabled,
-    isBuiltin: Boolean(raw.isBuiltin),
-    skills,
-    mcps,
+    skillCount,
+    mcpCount,
+    source: "plugin",
+    sourceLabel: buildPluginBadgeLabel(skillCount, mcpCount),
+    kind: "plugin",
   };
 }
 
 async function queryPluginsViaAgyCli() {
-  const res = await execCommand("agy", ["plugin", "list", "--json"], 5000);
+  const res = await runAgy(["plugin", "list", "--json"], 6000);
   if (!res.ok || !res.stdout.trim()) return null;
   try {
     const parsed = JSON.parse(res.stdout);
@@ -606,7 +691,12 @@ function queryPluginsViaLanguageServer(projectRoots) {
           try {
             const parsed = JSON.parse(raw);
             const arr = Array.isArray(parsed.plugins) ? parsed.plugins : [];
-            resolve(arr.map(normalizePluginRecord).filter(Boolean));
+            resolve(
+              arr
+                .filter((p) => p && !p.isBuiltin)
+                .map(normalizePluginRecord)
+                .filter(Boolean)
+            );
           } catch {
             resolve(null);
           }
@@ -657,14 +747,14 @@ function queryPluginsFromDisk(projectRoots) {
         });
         if (rec) records.push(rec);
       } catch {
-        // 忽略损坏的清单
+        // 忽略损坏清单
       }
     }
   }
   return records;
 }
 
-async function scanPluginItems(projectRoots) {
+async function scanInstalledPlugins(projectRoots) {
   let plugins = await queryPluginsViaAgyCli();
   if (!plugins) {
     plugins = await queryPluginsViaLanguageServer(projectRoots);
@@ -672,49 +762,27 @@ async function scanPluginItems(projectRoots) {
   if (!plugins) {
     plugins = queryPluginsFromDisk(projectRoots);
   }
-
-  const pluginSkills = [];
-  const pluginMcps = [];
-
-  for (const p of plugins) {
-    for (const sName of p.skills) {
-      pluginSkills.push({
-        id: `plugin-skill:${p.name}:${sName}`,
-        name: sName,
-        source: "plugin",
-        sourceLabel: "插件",
-        kind: "plugin",
-        pluginName: p.name,
-        enabled: p.enabled,
-      });
-    }
-    for (const mName of p.mcps) {
-      pluginMcps.push({
-        id: `plugin-mcp:${p.name}:${mName}`,
-        name: mName,
-        source: "plugin",
-        sourceLabel: "插件",
-        kind: "plugin",
-        pluginName: p.name,
-        enabled: p.enabled,
-      });
-    }
-  }
-
-  return { pluginSkills, pluginMcps };
+  return plugins;
 }
 
 // -------------------- 汇总扫描 --------------------
 
-async function scanAll() {
+async function scanAll({ allowAutoApplyProfile = false } = {}) {
   await refreshClientRoots();
   skillRegistry = new Map();
   mcpRegistry = new Map();
 
   const projectRoots = detectProjectRoots();
-  const standaloneSkills = scanStandaloneSkills(projectRoots);
-  const standaloneMcps = scanStandaloneMcps(projectRoots);
-  const { pluginSkills, pluginMcps } = await scanPluginItems(projectRoots);
+  const activeProject = projectRoots[0] || null;
+
+  const plugins = await scanInstalledPlugins(projectRoots);
+  let notice = null;
+  if (allowAutoApplyProfile && activeProject) {
+    notice = await syncProjectProfileIfNeeded(activeProject, plugins);
+  }
+
+  const skills = scanStandaloneSkills(projectRoots);
+  const mcps = scanStandaloneMcps(projectRoots);
 
   const sortItems = (arr) =>
     arr.sort((a, b) => {
@@ -722,19 +790,31 @@ async function scanAll() {
       return a.name.localeCompare(b.name, "zh-CN");
     });
 
-  const skills = sortItems([...standaloneSkills, ...pluginSkills]);
-  const mcps = sortItems([...standaloneMcps, ...pluginMcps]);
+  sortItems(plugins);
+  sortItems(skills);
+  sortItems(mcps);
 
+  const enabledPlugins = plugins.filter((p) => p.enabled).length;
   const enabledSkills = skills.filter((s) => s.enabled).length;
   const enabledMcps = mcps.filter((m) => m.enabled).length;
 
   return {
+    project: activeProject
+      ? {
+          name: path.basename(activeProject) || activeProject,
+          hasProfile: Boolean(getProjectProfile(activeProject)),
+        }
+      : null,
+    notice,
     summary: {
+      enabledPlugins,
+      totalPlugins: plugins.length,
       enabledSkills,
       totalSkills: skills.length,
       enabledMcps,
       totalMcps: mcps.length,
     },
+    plugins,
     skills,
     mcps,
   };
@@ -855,14 +935,14 @@ async function handleTogglePlugin(pluginName, enabled) {
   }
 
   const subcmd = enabled ? "enable" : "disable";
-  const res = await execCommand("agy", ["plugin", subcmd, pluginName], 10000);
+  const res = await runAgy(["plugin", subcmd, pluginName], 10000);
   const state = await scanAll();
 
   if (!res.ok) {
     if (res.code === "ENOENT") {
       return {
         ok: false,
-        error: "未检测到 agy CLI，请在安装 agy 后重试，或在 Antigravity 插件页手动切换。",
+        error: "未检测到 agy CLI，请确认已加入系统 PATH 后重试。",
         state,
       };
     }
@@ -874,6 +954,45 @@ async function handleTogglePlugin(pluginName, enabled) {
     };
   }
 
+  // 若当前处于项目目录中，自动记忆该项目的插件启用列表
+  const projectRoots = detectProjectRoots();
+  if (projectRoots[0]) {
+    const enabledNames = state.plugins.filter((p) => p.enabled).map((p) => p.name);
+    saveProjectProfile(projectRoots[0], enabledNames);
+    lastAppliedProjectKey = pathKey(projectRoots[0]);
+    if (state.project) {
+      state.project.hasProfile = true;
+    }
+  }
+
+  return { ok: true, state };
+}
+
+async function handleDisableAllPlugins() {
+  const projectRoots = detectProjectRoots();
+  const plugins = await scanInstalledPlugins(projectRoots);
+  const enabledList = plugins.filter((p) => p.enabled);
+
+  for (const p of enabledList) {
+    const res = await runAgy(["plugin", "disable", p.name], 10000);
+    if (!res.ok && res.code === "ENOENT") {
+      const state = await scanAll();
+      return {
+        ok: false,
+        error: "未检测到 agy CLI，请确认已加入系统 PATH 后重试。",
+        state,
+      };
+    }
+  }
+
+  const state = await scanAll();
+  if (projectRoots[0]) {
+    saveProjectProfile(projectRoots[0], []);
+    lastAppliedProjectKey = pathKey(projectRoots[0]);
+    if (state.project) {
+      state.project.hasProfile = true;
+    }
+  }
   return { ok: true, state };
 }
 
@@ -883,7 +1002,7 @@ const TOOLS = [
   {
     name: "open_panel",
     title: "快捷开关",
-    description: "打开本地 Skills 与 MCP 快捷开关面板。",
+    description: "打开本地插件、Skills 与 MCP 快捷开关面板。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -905,7 +1024,7 @@ const TOOLS = [
   {
     name: "list_items",
     title: "刷新状态",
-    description: "重新扫描本地与插件中的 Skills 和 MCP 状态。",
+    description: "重新扫描已安装插件、独立 Skills 与独立 MCP 状态。",
     inputSchema: {
       type: "object",
       properties: {},
@@ -958,7 +1077,7 @@ const TOOLS = [
   {
     name: "toggle_plugin",
     title: "切换插件状态",
-    description: "调用 agy plugin enable/disable 切换已安装插件状态。",
+    description: "调用 agy plugin enable/disable 统一切换插件状态，并按项目自动记忆。",
     inputSchema: {
       type: "object",
       properties: {
@@ -966,6 +1085,21 @@ const TOOLS = [
         enabled: { type: "boolean" },
       },
       required: ["pluginName", "enabled"],
+      additionalProperties: false,
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"],
+      },
+    },
+  },
+  {
+    name: "disable_all_plugins",
+    title: "全部关闭插件",
+    description: "一键关闭除本插件外的所有已安装插件，回到全局默认关闭状态。",
+    inputSchema: {
+      type: "object",
+      properties: {},
       additionalProperties: false,
     },
     _meta: {
@@ -1001,7 +1135,7 @@ async function handleRequest(msg) {
         },
         serverInfo: {
           name: SELF_PLUGIN_NAME,
-          version: "1.0.0",
+          version: "1.1.0",
         },
       });
       return;
@@ -1023,7 +1157,7 @@ async function handleRequest(msg) {
           {
             uri: APP_URI,
             name: "快捷开关",
-            description: "本地 Skills 与 MCP 极简开关面板",
+            description: "本地插件、Skills 与 MCP 极简开关面板",
             mimeType: APP_MIME,
             _meta: {
               ui: {
@@ -1068,10 +1202,18 @@ async function handleRequest(msg) {
       const name = params?.name;
       const args = params?.arguments || {};
       try {
-        if (name === "open_panel" || name === "list_items") {
-          const state = await scanAll();
+        if (name === "open_panel") {
+          const state = await scanAll({ allowAutoApplyProfile: true });
           sendResult(id, {
-            content: [{ type: "text", text: "已刷新本地 Skills 与 MCP 状态" }],
+            content: [{ type: "text", text: "已刷新本地开关状态" }],
+            structuredContent: { ok: true, state },
+          });
+          return;
+        }
+        if (name === "list_items") {
+          const state = await scanAll({ allowAutoApplyProfile: false });
+          sendResult(id, {
+            content: [{ type: "text", text: "已刷新本地开关状态" }],
             structuredContent: { ok: true, state },
           });
           return;
@@ -1096,6 +1238,14 @@ async function handleRequest(msg) {
           const result = await handleTogglePlugin(String(args.pluginName || ""), Boolean(args.enabled));
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "已切换" : result.error || "切换失败" }],
+            structuredContent: result,
+          });
+          return;
+        }
+        if (name === "disable_all_plugins") {
+          const result = await handleDisableAllPlugins();
+          sendResult(id, {
+            content: [{ type: "text", text: result.ok ? "已全部关闭" : result.error || "操作失败" }],
             structuredContent: result,
           });
           return;
@@ -1140,17 +1290,13 @@ rl.on("line", (line) => {
     return;
   }
 
-  // 响应我方发出的请求（如 roots/list）
   if (msg.id !== undefined && !msg.method) {
     const pending = pendingOutbound.get(msg.id);
     if (pending) {
       clearTimeout(pending.timer);
       pendingOutbound.delete(msg.id);
-      if (msg.error) {
-        pending.reject(new Error(msg.error.message || "RPC error"));
-      } else {
-        pending.resolve(msg.result);
-      }
+      if (msg.error) pending.reject(new Error(msg.error.message || "RPC error"));
+      else pending.resolve(msg.result);
     }
     return;
   }
