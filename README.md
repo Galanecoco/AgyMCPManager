@@ -10,7 +10,7 @@
 
 **AgyMCPManager（插件名：`quick-toggle` / 快捷开关）** 是一个极简、纯中文、**零 Token 占用**的 Antigravity 本地侧边栏插件。它帮助你按「全局 / 指定项目」统一管理 **插件（Plugins）**、**独立 Skill** 与 **独立 MCP 服务** 的启用和关闭，避免在普通对话或无关项目中加载多余工具，保持上下文清爽高效。
 
-> 当前版本：`v1.9.0` · 运行时零 npm 依赖 · 支持深浅色主题自适应
+> 当前版本：`v1.9.1` · 运行时零 npm 依赖 · 支持深浅色主题自适应
 
 ### 核心特性
 
@@ -116,7 +116,7 @@ AgyMCPManager/
 
 **AgyMCPManager (plugin name: `quick-toggle` / 快捷开关)** is a minimal, zero-token-overhead local sidebar plugin for Antigravity. It lets you manage **Plugins**, **standalone Skills**, and **standalone MCP servers** per scope (**Global** vs. **individual Projects**) with a clean Material Design 3 interface—so you only load what you need for each project.
 
-> Current Version: `v1.9.0` · Zero runtime npm dependencies · Adaptive dark/light theme
+> Current Version: `v1.9.1` · Zero runtime npm dependencies · Adaptive dark/light theme
 
 ### Key Features
 

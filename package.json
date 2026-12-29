@@ -1,6 +1,7 @@
 {
   "name": "antigravity-quick-toggle",
-  "version": "1.0.0",
+  "version": "1.9.1",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "description": "极简、纯中文、零 token 占用的 Antigravity Skills 与 MCP 快捷开关侧边栏插件",
