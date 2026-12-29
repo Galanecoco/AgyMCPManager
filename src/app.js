@@ -4,13 +4,12 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "quick-toggle", version: "1.1.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.2.0" }, {});
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
-const projectBarEl = document.getElementById("project-bar");
-const projectNameEl = document.getElementById("project-name");
-const projectBadgeEl = document.getElementById("project-badge");
+const scopeSelectEl = document.getElementById("scope-select");
+const pluginsTitleEl = document.getElementById("plugins-title");
 const pluginsListEl = document.getElementById("plugins-list");
 const disableAllBtn = document.getElementById("disable-all-btn");
 const skillsSectionEl = document.getElementById("skills-section");
@@ -20,6 +19,7 @@ const mcpsListEl = document.getElementById("mcps-list");
 const toastEl = document.getElementById("toast");
 
 let currentState = null;
+let selectedScope = "global";
 let isLoading = false;
 let toastTimer = null;
 let initialDataReceived = false;
@@ -38,6 +38,7 @@ function showToast(message, isInfo = false) {
 function setRefreshing(loading) {
   isLoading = loading;
   refreshBtn.disabled = loading;
+  scopeSelectEl.disabled = loading;
   refreshBtn.classList.toggle("spinning", loading);
 }
 
@@ -50,6 +51,32 @@ function applyTheme(ctx) {
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
   }
+}
+
+function renderScopeOptions(state) {
+  const prevValue = state.selectedScope || selectedScope || "global";
+  selectedScope = prevValue;
+
+  scopeSelectEl.replaceChildren();
+
+  const globalOpt = document.createElement("option");
+  globalOpt.value = "global";
+  globalOpt.textContent = "全局（默认）";
+  scopeSelectEl.appendChild(globalOpt);
+
+  const projects = Array.isArray(state.projects) ? state.projects : [];
+  for (const proj of projects) {
+    const opt = document.createElement("option");
+    opt.value = proj.id;
+    const suffixes = [];
+    if (proj.isCurrent) suffixes.push("当前");
+    if (proj.enabledCount > 0) suffixes.push(`已开 ${proj.enabledCount}`);
+    opt.textContent =
+      suffixes.length > 0 ? `项目：${proj.name}（${suffixes.join(" · ")}）` : `项目：${proj.name}`;
+    scopeSelectEl.appendChild(opt);
+  }
+
+  scopeSelectEl.value = selectedScope;
 }
 
 function createItemRow(item, category) {
@@ -90,19 +117,31 @@ function createItemRow(item, category) {
     try {
       let result;
       if (category === "plugin") {
-        result = await app.callServerTool({
-          name: "toggle_plugin",
-          arguments: {
-            pluginName: item.pluginName || item.name,
-            enabled: nextEnabled,
-          },
-        });
+        if (selectedScope === "global") {
+          result = await app.callServerTool({
+            name: "toggle_plugin",
+            arguments: {
+              pluginName: item.pluginName || item.name,
+              enabled: nextEnabled,
+            },
+          });
+        } else {
+          result = await app.callServerTool({
+            name: "toggle_project_plugin",
+            arguments: {
+              projectId: selectedScope,
+              pluginName: item.pluginName || item.name,
+              enabled: nextEnabled,
+            },
+          });
+        }
       } else if (category === "skill") {
         result = await app.callServerTool({
           name: "toggle_skill",
           arguments: {
             id: item.id,
             enabled: nextEnabled,
+            scope: selectedScope,
           },
         });
       } else {
@@ -111,6 +150,7 @@ function createItemRow(item, category) {
           arguments: {
             id: item.id,
             enabled: nextEnabled,
+            scope: selectedScope,
           },
         });
       }
@@ -119,14 +159,14 @@ function createItemRow(item, category) {
       if (payload?.state) {
         renderState(payload.state);
       } else {
-        await refreshList();
+        await refreshList(selectedScope);
       }
       if (payload && payload.ok === false && payload.error) {
         showToast(payload.error, false);
       }
     } catch (err) {
       showToast(`操作失败：${err?.message || "未知错误"}`, false);
-      await refreshList();
+      await refreshList(selectedScope);
     }
   });
 
@@ -158,19 +198,15 @@ function renderState(state) {
   currentState = state;
   initialDataReceived = true;
 
+  renderScopeOptions(state);
+
   const pCount = state.summary?.enabledPlugins ?? 0;
   const sCount = state.summary?.enabledSkills ?? 0;
   const mCount = state.summary?.enabledMcps ?? 0;
   summaryEl.textContent = `已启用：${pCount} 个插件 · ${sCount} 个 Skill · ${mCount} 个 MCP`;
 
-  if (state.project) {
-    projectNameEl.textContent = `项目：${state.project.name}`;
-    projectBadgeEl.textContent = state.project.hasProfile ? "已自动记忆" : "按项目记忆";
-    projectBarEl.classList.remove("hidden");
-  } else {
-    projectBarEl.classList.add("hidden");
-  }
-
+  pluginsTitleEl.textContent =
+    selectedScope === "global" ? "全局插件" : "项目插件（写入 .agents/plugins/）";
   renderList(pluginsListEl, state.plugins, "plugin", "暂无已安装插件");
   disableAllBtn.disabled = pCount === 0;
 
@@ -185,19 +221,15 @@ function renderState(state) {
   if (hasMcps) {
     renderList(mcpsListEl, state.mcps, "mcp", "");
   }
-
-  if (state.notice) {
-    showToast(state.notice, true);
-  }
 }
 
-async function refreshList() {
+async function refreshList(scope = selectedScope) {
   if (isLoading) return;
   setRefreshing(true);
   try {
     const result = await app.callServerTool({
       name: "list_items",
-      arguments: {},
+      arguments: scope ? { scope } : {},
     });
     if (result?.structuredContent?.state) {
       renderState(result.structuredContent.state);
@@ -210,7 +242,12 @@ async function refreshList() {
 }
 
 refreshBtn.addEventListener("click", () => {
-  void refreshList();
+  void refreshList(selectedScope);
+});
+
+scopeSelectEl.addEventListener("change", () => {
+  selectedScope = scopeSelectEl.value || "global";
+  void refreshList(selectedScope);
 });
 
 disableAllBtn.addEventListener("click", async () => {
@@ -219,7 +256,7 @@ disableAllBtn.addEventListener("click", async () => {
   try {
     const result = await app.callServerTool({
       name: "disable_all_plugins",
-      arguments: {},
+      arguments: { scope: selectedScope },
     });
     const payload = result?.structuredContent;
     if (payload?.state) {
@@ -228,11 +265,11 @@ disableAllBtn.addEventListener("click", async () => {
     if (payload?.ok === false && payload?.error) {
       showToast(payload.error, false);
     } else {
-      showToast("已关闭全部插件", true);
+      showToast(selectedScope === "global" ? "已关闭全部全局插件" : "已清空该项目插件", true);
     }
   } catch (err) {
     showToast(`操作失败：${err?.message || "未知错误"}`, false);
-    await refreshList();
+    await refreshList(selectedScope);
   }
 });
 
@@ -258,7 +295,7 @@ async function init() {
 
   setTimeout(() => {
     if (!initialDataReceived) {
-      void refreshList();
+      void refreshList("");
     }
   }, 180);
 }

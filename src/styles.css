@@ -157,34 +157,42 @@ body {
   to { transform: rotate(360deg); }
 }
 
-/* 项目记忆提示条（仅在项目内显示） */
-.project-bar {
+/* 范围/项目切换胶囊 */
+.scope-bar {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  padding: 7px 14px;
+  padding: 8px 12px 8px 14px;
+  border-radius: 9999px;
+  background: var(--qt-surface-card);
+}
+
+.scope-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--qt-text-muted);
+  flex-shrink: 0;
+}
+
+.scope-select {
+  flex: 1;
+  min-width: 0;
+  height: 28px;
+  padding: 0 10px;
+  border: none;
   border-radius: 9999px;
   background: var(--qt-tertiary-container);
   color: var(--qt-on-tertiary-container);
-  font-size: 11.5px;
+  font-family: inherit;
+  font-size: 12px;
   font-weight: 600;
+  cursor: pointer;
+  outline: none;
 }
 
-.project-bar.hidden {
-  display: none;
-}
-
-.project-name {
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.project-badge {
-  opacity: 0.85;
-  flex-shrink: 0;
-  font-weight: 500;
+.scope-select option {
+  background: var(--qt-surface-card);
+  color: var(--qt-text);
 }
 
 /* 列表分区卡片 */

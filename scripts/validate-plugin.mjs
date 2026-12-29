@@ -176,11 +176,14 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.ok(readRes.contents[0].text.includes("已启用") || readRes.contents[0].text.includes("正在扫描"));
     console.log("[PASS] UI 资源 MIME 与内容校验通过");
 
-    // 校验扫描结果（插件已统一整合，不重复展开到独立 Skills / MCP）
+    // 校验扫描结果（自动识别本机项目 + 默认选中当前项目 + 列出本机全部插件）
     const listRes = await client.request("tools/call", { name: "list_items", arguments: {} });
     const state1 = listRes.structuredContent.state;
-    assert.ok(Array.isArray(state1.plugins), "应返回整合后的 plugins 列表");
-    assert.ok(state1.project && state1.project.name === "sample-project", "应正确识别当前项目名称");
+    assert.ok(Array.isArray(state1.projects) && state1.projects.length >= 1, "应识别到项目列表");
+    const currentProj = state1.projects.find((p) => p.name === "sample-project" && p.isCurrent);
+    assert.ok(currentProj, "应识别当前工作区项目");
+    assert.equal(state1.selectedScope, currentProj.id, "在项目内打开时应默认选中当前项目");
+    assert.ok(Array.isArray(state1.plugins), "应返回该项目视图下的本机全部插件列表");
     assert.ok(
       state1.skills.every((s) => s.kind === "standalone"),
       "独立 Skills 列表不应混入插件自带的 Skill"
@@ -194,10 +197,40 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.ok(demoSkill && demoSkill.enabled === true && demoSkill.sourceLabel === "当前项目");
     assert.ok(demoMcp && demoMcp.enabled === true && demoMcp.sourceLabel === "当前项目");
 
+    // 校验项目级插件写入 .agents/plugins/ws-<name>/ 与关闭移除
+    if (state1.plugins.length > 0) {
+      const targetPlugin = state1.plugins[0];
+      const enProjPlugin = await client.request("tools/call", {
+        name: "toggle_project_plugin",
+        arguments: { projectId: currentProj.id, pluginName: targetPlugin.pluginName, enabled: true },
+      });
+      assert.equal(enProjPlugin.structuredContent.ok, true);
+      const wsPluginManifest = path.join(
+        projDir,
+        ".agents",
+        "plugins",
+        `ws-${targetPlugin.pluginName}`,
+        "plugin.json"
+      );
+      assert.ok(fs.existsSync(wsPluginManifest), "项目开启插件后应写入 .agents/plugins/ws-<name>/");
+      const enabledEntry = enProjPlugin.structuredContent.state.plugins.find(
+        (p) => p.pluginName === targetPlugin.pluginName
+      );
+      assert.equal(enabledEntry.enabled, true);
+
+      const disProjPlugin = await client.request("tools/call", {
+        name: "toggle_project_plugin",
+        arguments: { projectId: currentProj.id, pluginName: targetPlugin.pluginName, enabled: false },
+      });
+      assert.equal(disProjPlugin.structuredContent.ok, true);
+      assert.ok(!fs.existsSync(wsPluginManifest), "项目关闭插件后应移除项目内副本");
+      console.log("[PASS] 项目级 .agents/plugins/ 独立写入与关闭校验通过");
+    }
+
     // 校验独立 Skill 无损关闭与重新开启
     const disSkill = await client.request("tools/call", {
       name: "toggle_skill",
-      arguments: { id: demoSkill.id, enabled: false },
+      arguments: { id: demoSkill.id, enabled: false, scope: currentProj.id },
     });
     assert.equal(disSkill.structuredContent.ok, true);
     const disabledPath = path.join(projDir, ".agents", "skills-disabled", "demo-skill", "SKILL.md");
@@ -206,7 +239,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
 
     const enSkill = await client.request("tools/call", {
       name: "toggle_skill",
-      arguments: { id: demoSkill.id, enabled: true },
+      arguments: { id: demoSkill.id, enabled: true, scope: currentProj.id },
     });
     assert.equal(enSkill.structuredContent.ok, true);
     assert.ok(fs.existsSync(path.join(skillDir, "SKILL.md")), "重新开启后目录应无损移回 skills/");
@@ -215,7 +248,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     // 校验独立 MCP 无损关闭与重新开启（保留 API Key）
     const disMcp = await client.request("tools/call", {
       name: "toggle_mcp",
-      arguments: { id: demoMcp.id, enabled: false },
+      arguments: { id: demoMcp.id, enabled: false, scope: currentProj.id },
     });
     assert.equal(disMcp.structuredContent.ok, true);
     const afterDisable = JSON.parse(fs.readFileSync(mcpFile, "utf8"));
@@ -225,7 +258,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
 
     const enMcp = await client.request("tools/call", {
       name: "toggle_mcp",
-      arguments: { id: demoMcp.id, enabled: true },
+      arguments: { id: demoMcp.id, enabled: true, scope: currentProj.id },
     });
     assert.equal(enMcp.structuredContent.ok, true);
     const afterEnable = JSON.parse(fs.readFileSync(mcpFile, "utf8"));

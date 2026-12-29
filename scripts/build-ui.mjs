@@ -42,14 +42,16 @@ const html = `<!doctype html>
       </button>
     </header>
 
-    <div id="project-bar" class="project-bar hidden">
-      <span id="project-name" class="project-name"></span>
-      <span id="project-badge" class="project-badge"></span>
+    <div class="scope-bar">
+      <label class="scope-label" for="scope-select">范围</label>
+      <select id="scope-select" class="scope-select" aria-label="选择全局或项目">
+        <option value="global">全局（默认）</option>
+      </select>
     </div>
 
     <section class="section-card" aria-label="插件列表">
       <div class="section-header">
-        <h2 class="section-title">插件</h2>
+        <h2 id="plugins-title" class="section-title">全局插件</h2>
         <button id="disable-all-btn" class="section-action" type="button" disabled>全部关闭</button>
       </div>
       <div id="plugins-list" class="item-list">
