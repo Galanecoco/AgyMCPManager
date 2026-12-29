@@ -30,9 +30,9 @@ const html = `<!doctype html>
   <style>${css}</style>
 </head>
 <body>
-  <main class="app-shell">
+  <main id="app-shell" class="app-shell is-booting">
     <header class="top-bar">
-      <div id="summary-text" class="summary-text">正在扫描…</div>
+      <div id="summary-text" class="summary-text">已启用：0 插件 · 0 独立 Skill</div>
       <button id="refresh-btn" class="refresh-btn" type="button" title="刷新列表">
         <svg class="refresh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12a9 9 0 1 1-2.64-6.36" />
@@ -45,30 +45,111 @@ const html = `<!doctype html>
     <div class="scope-bar">
       <label class="scope-label" for="scope-select">范围</label>
       <select id="scope-select" class="scope-select" aria-label="选择全局或项目">
-        <option value="global">全局（默认）</option>
+        <option value="global">全局（普通对话默认）</option>
       </select>
     </div>
 
     <section class="section-card" aria-label="插件列表">
       <div class="section-header">
-        <h2 id="plugins-title" class="section-title">全局插件</h2>
-        <button id="disable-all-btn" class="section-action" type="button" disabled>全部关闭</button>
+        <div class="section-title-wrap">
+          <h2 id="plugins-title" class="section-title">插件</h2>
+          <span id="plugins-count" class="section-count">0/0</span>
+        </div>
+        <div class="section-actions">
+          <button id="toggle-add-plugin-btn" class="section-action add-trigger" type="button">+ 添加</button>
+          <button id="disable-all-btn" class="section-action" type="button" disabled>全部关闭</button>
+        </div>
       </div>
-      <div id="plugins-list" class="item-list">
-        <div class="empty-hint">加载中…</div>
+
+      <div id="add-plugin-drawer" class="add-drawer hidden">
+        <div class="mode-group" role="tablist" aria-label="添加插件方式">
+          <button id="plugin-mode-import" class="mode-btn active" type="button">本地导入</button>
+          <button id="plugin-mode-create" class="mode-btn" type="button">新建插件</button>
+        </div>
+
+        <div id="plugin-panel-import" class="form-panel">
+          <div class="input-row">
+            <input id="plugin-import-path" class="qt-input" type="text" placeholder="粘贴插件目录或含 Skill 的文件夹路径…" />
+            <button id="plugin-browse-btn" class="browse-btn" type="button">浏览</button>
+          </div>
+          <input id="plugin-import-name" class="qt-input" type="text" placeholder="自定义插件名称（选填，留空自动识别）" />
+          <div class="form-hint">支持标准插件文件夹，也可将含 SKILL.md 的文件夹自动打包为插件</div>
+        </div>
+
+        <div id="plugin-panel-create" class="form-panel hidden">
+          <input id="plugin-create-name" class="qt-input" type="text" placeholder="插件名称（如 my-tools）" />
+          <input id="plugin-create-desc" class="qt-input" type="text" placeholder="插件功能简述（选填）" />
+          <textarea id="plugin-create-skill" class="qt-textarea" placeholder="内置 Skill 指令内容（选填，支持 Markdown）"></textarea>
+        </div>
+
+        <div class="drawer-footer">
+          <label class="check-label">
+            <input id="plugin-enable-now" type="checkbox" checked />
+            <span>在当前范围启用</span>
+          </label>
+          <div class="drawer-btns">
+            <button id="plugin-cancel-btn" class="btn-cancel" type="button">取消</button>
+            <button id="plugin-submit-btn" class="btn-submit" type="button">确认添加</button>
+          </div>
+        </div>
       </div>
+
+      <div id="plugins-list" class="item-list"></div>
     </section>
 
-    <section id="skills-section" class="section-card hidden" aria-label="独立 Skills 列表">
+    <section id="skills-section" class="section-card" aria-label="独立 Skill 列表">
       <div class="section-header">
-        <h2 class="section-title">独立 Skills</h2>
+        <div class="section-title-wrap">
+          <h2 class="section-title">独立 Skill</h2>
+          <span id="skills-count" class="section-count">0/0</span>
+        </div>
+        <div class="section-actions">
+          <button id="toggle-add-skill-btn" class="section-action add-trigger" type="button">+ 添加</button>
+        </div>
       </div>
+
+      <div id="add-skill-drawer" class="add-drawer hidden">
+        <div class="mode-group" role="tablist" aria-label="添加独立 Skill 方式">
+          <button id="skill-mode-import" class="mode-btn active" type="button">本地导入</button>
+          <button id="skill-mode-create" class="mode-btn" type="button">直接新建</button>
+        </div>
+
+        <div id="skill-panel-import" class="form-panel">
+          <div class="input-row">
+            <input id="skill-import-path" class="qt-input" type="text" placeholder="粘贴 Skill 文件夹或 .md 文件路径…" />
+            <button id="skill-browse-dir-btn" class="browse-btn" type="button">选目录</button>
+            <button id="skill-browse-file-btn" class="browse-btn" type="button">选文件</button>
+          </div>
+          <input id="skill-import-name" class="qt-input" type="text" placeholder="自定义 Skill 名称（选填，留空自动识别）" />
+        </div>
+
+        <div id="skill-panel-create" class="form-panel hidden">
+          <input id="skill-create-name" class="qt-input" type="text" placeholder="独立 Skill 名称（如 code-style）" />
+          <input id="skill-create-desc" class="qt-input" type="text" placeholder="触发说明（选填，何时使用此技能）" />
+          <textarea id="skill-create-content" class="qt-textarea" placeholder="填写该独立 Skill 的具体规范或提示词（Markdown）…"></textarea>
+        </div>
+
+        <div class="drawer-footer">
+          <label class="check-label">
+            <input id="skill-enable-now" type="checkbox" checked />
+            <span>在当前范围启用</span>
+          </label>
+          <div class="drawer-btns">
+            <button id="skill-cancel-btn" class="btn-cancel" type="button">取消</button>
+            <button id="skill-submit-btn" class="btn-submit" type="button">确认添加</button>
+          </div>
+        </div>
+      </div>
+
       <div id="skills-list" class="item-list"></div>
     </section>
 
     <section id="mcps-section" class="section-card hidden" aria-label="独立 MCP 列表">
       <div class="section-header">
-        <h2 class="section-title">独立 MCP</h2>
+        <div class="section-title-wrap">
+          <h2 class="section-title">独立 MCP</h2>
+          <span id="mcps-count" class="section-count">0/0</span>
+        </div>
       </div>
       <div id="mcps-list" class="item-list"></div>
     </section>

@@ -40,7 +40,6 @@ function checkStaticPluginStructure() {
     assert.ok(fs.existsSync(logoPath), `logo 文件缺失: ${manifest.logo}`);
   }
 
-  // 严禁包含多余的 skills / rules / agents / hooks
   for (const forbidden of ["skills", "rules", "agents", "hooks.json", "node_modules"]) {
     assert.ok(!fs.existsSync(path.join(PLUGIN_DIR, forbidden)), `插件不应包含 ${forbidden}`);
   }
@@ -56,6 +55,7 @@ function checkStaticPluginStructure() {
   assert.ok(html.length > 500 && Buffer.byteLength(html, "utf8") < 10 * 1024 * 1024);
   assert.ok(!/<script[^>]+src=/i.test(html), "HTML 不得引用外部脚本");
   assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(html), "HTML 不得引用外部样式表");
+  assert.ok(html.includes("独立 Skill") && html.includes("确认添加"), "HTML 应包含插件与独立 Skill 双分区及手动添加入口");
   console.log("[PASS] 静态插件结构与零依赖校验通过");
 }
 
@@ -106,6 +106,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
   const projDir = path.join(tmpDir, "sample-project");
   const skillDir = path.join(projDir, ".agents", "skills", "demo-skill");
   const mcpFile = path.join(projDir, ".agents", "mcp_config.json");
+  const importSkillFile = path.join(tmpDir, "imported-note.md");
 
   fs.mkdirSync(skillDir, { recursive: true });
   fs.writeFileSync(
@@ -113,6 +114,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     "---\nname: demo-skill\ndescription: test\n---\n# Demo\n",
     "utf8"
   );
+  fs.writeFileSync(importSkillFile, "# Imported Skill Body\nFollow these steps.\n", "utf8");
   fs.writeFileSync(
     mcpFile,
     JSON.stringify(
@@ -150,7 +152,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
 
     // 校验所有工具均为 app-only（零 token 占用）
     const { tools } = await client.request("tools/list");
-    assert.ok(tools.length >= 4);
+    assert.ok(tools.length >= 10);
     for (const t of tools) {
       assert.deepEqual(
         t._meta?.ui?.visibility,
@@ -165,7 +167,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const entrypoints = openTool._meta["com.google.antigravity/ui"]?.entrypoints || [];
     const types = entrypoints.map((e) => e.type).sort();
     assert.deepEqual(types, ["aux_pane", "global"], "必须仅注册 aux_pane 和 global 入口");
-    console.log("[PASS] MCP 协议、零 token 可见性及双入口校验通过");
+    console.log("[PASS] MCP 协议、全部 10 个工具零 token 可见性及双入口校验通过");
 
     // 校验资源读取
     const { resources } = await client.request("resources/list");
@@ -173,10 +175,15 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.equal(resources[0].mimeType, "text/html;profile=mcp-app");
     const readRes = await client.request("resources/read", { uri: "ui://quick-toggle/app.html" });
     assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
-    assert.ok(readRes.contents[0].text.includes("已启用") || readRes.contents[0].text.includes("正在扫描"));
+    assert.ok(readRes.contents[0].text.includes("已启用"));
     console.log("[PASS] UI 资源 MIME 与内容校验通过");
 
-    // 校验扫描结果（自动识别本机项目 + 默认选中当前项目 + 列出本机全部插件）
+    // 校验 open_panel 带有防闪烁版本号与唯一 panelToken
+    const openRes = await client.request("tools/call", { name: "open_panel", arguments: {} });
+    assert.ok(openRes.structuredContent.panelToken?.startsWith("pt-"), "open_panel 应生成唯一 panelToken");
+    assert.equal(openRes.structuredContent.stateVersion, 2);
+
+    // 校验扫描结果（自动识别本机项目 + 默认选中当前项目 + 全机汇聚插件列表）
     const listRes = await client.request("tools/call", { name: "list_items", arguments: {} });
     const state1 = listRes.structuredContent.state;
     assert.ok(Array.isArray(state1.projects) && state1.projects.length >= 1, "应识别到项目列表");
@@ -186,7 +193,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.ok(Array.isArray(state1.plugins), "应返回该项目视图下的本机全部插件列表");
     assert.ok(
       state1.skills.every((s) => s.kind === "standalone"),
-      "独立 Skills 列表不应混入插件自带的 Skill"
+      "独立 Skill 列表不应混入插件自带的 Skill"
     );
     assert.ok(
       state1.mcps.every((m) => m.kind === "standalone"),
@@ -244,6 +251,40 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.equal(enSkill.structuredContent.ok, true);
     assert.ok(fs.existsSync(path.join(skillDir, "SKILL.md")), "重新开启后目录应无损移回 skills/");
     console.log("[PASS] 独立 Skill 无损目录迁移校验通过");
+
+    // 校验手动新建独立 Skill 与本地导入独立 Skill
+    const createSkillRes = await client.request("tools/call", {
+      name: "add_skill",
+      arguments: {
+        mode: "create",
+        name: "custom-created-skill",
+        description: "用于单元测试的自定义独立技能",
+        content: "# Custom Rule\nDo things cleanly.",
+        enableNow: true,
+        scope: currentProj.id,
+      },
+    });
+    assert.equal(createSkillRes.structuredContent.ok, true);
+    assert.ok(
+      fs.existsSync(path.join(projDir, ".agents", "skills", "custom-created-skill", "SKILL.md")),
+      "新建独立 Skill 应写入对应目录"
+    );
+
+    const importSkillRes = await client.request("tools/call", {
+      name: "add_skill",
+      arguments: {
+        mode: "import",
+        sourcePath: `"${importSkillFile}"`,
+        enableNow: false,
+        scope: currentProj.id,
+      },
+    });
+    assert.equal(importSkillRes.structuredContent.ok, true);
+    assert.ok(
+      fs.existsSync(path.join(projDir, ".agents", "skills-disabled", "imported-note", "SKILL.md")),
+      "导入独立 .md 并设为未启用时应写入 skills-disabled/"
+    );
+    console.log("[PASS] 手动新建与本地导入独立 Skill 校验通过");
 
     // 校验独立 MCP 无损关闭与重新开启（保留 API Key）
     const disMcp = await client.request("tools/call", {
