@@ -1,7 +1,7 @@
 {
   "name": "quick-toggle",
   "displayName": "快捷开关",
-  "version": "1.4.0",
-  "description": "极简、纯中文、零 token 占用的 Antigravity 插件、Skills 与 MCP 快捷开关，毫秒级秒开、自动跟随当前项目切换、实时同步内置与用户插件状态。",
+  "version": "1.5.0",
+  "description": "极简、纯中文、零 token 占用的 Antigravity 插件快捷开关，自动识别当前对话所属项目并切换对应项目插件列表，毫秒级秒开。",
   "logo": "assets/logo.svg"
 }

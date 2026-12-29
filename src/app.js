@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "quick-toggle", version: "1.4.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.5.0" }, {});
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
@@ -55,8 +55,19 @@ function applyTheme(ctx) {
   }
 }
 
-function updateSummaryText(pCount, sCount, mCount) {
-  summaryEl.textContent = `已启用：${pCount} 个插件 · ${sCount} 个 Skill · ${mCount} 个 MCP`;
+function updateSummaryText(summary) {
+  const pCount = Math.max(0, summary?.enabledPlugins ?? 0);
+  const pTotal = Math.max(0, summary?.totalPlugins ?? 0);
+  const sCount = Math.max(0, summary?.enabledSkills ?? 0);
+  const sTotal = Math.max(0, summary?.totalSkills ?? 0);
+  const mCount = Math.max(0, summary?.enabledMcps ?? 0);
+  const mTotal = Math.max(0, summary?.totalMcps ?? 0);
+
+  if (sTotal === 0 && mTotal === 0) {
+    summaryEl.textContent = `已启用：${pCount} / ${pTotal} 个插件`;
+  } else {
+    summaryEl.textContent = `已启用：${pCount} 插件 · ${sCount} Skill · ${mCount} MCP`;
+  }
   disableAllBtn.disabled = pCount === 0;
 }
 
@@ -125,11 +136,7 @@ function createItemRow(item, category) {
       if (category === "plugin") currentState.summary.enabledPlugins += delta;
       else if (category === "skill") currentState.summary.enabledSkills += delta;
       else currentState.summary.enabledMcps += delta;
-      updateSummaryText(
-        Math.max(0, currentState.summary.enabledPlugins),
-        Math.max(0, currentState.summary.enabledSkills),
-        Math.max(0, currentState.summary.enabledMcps)
-      );
+      updateSummaryText(currentState.summary);
     }
 
     toggleBtn.disabled = true;
@@ -213,11 +220,7 @@ function renderState(state) {
   }
 
   renderScopeOptions(state);
-
-  const pCount = state.summary?.enabledPlugins ?? 0;
-  const sCount = state.summary?.enabledSkills ?? 0;
-  const mCount = state.summary?.enabledMcps ?? 0;
-  updateSummaryText(pCount, sCount, mCount);
+  updateSummaryText(state.summary);
 
   pluginsTitleEl.textContent = "插件";
   renderList(pluginsListEl, state.plugins, "plugin", "暂无已安装插件");
@@ -250,8 +253,8 @@ async function refreshList(scope = selectedScope, refreshRoots = false) {
 }
 
 /**
- * 静默检测当前活动项目是否切换（如切进 KeyFlow 或切回非项目对话）
- * 仅在项目变化时自动切换下拉框并刷新列表，不影响手动浏览其他项目。
+ * 静默监测当前活动对话是否切换了项目（例如切进 KeyFlow / Pickupwidght，或切回普通非项目对话）。
+ * 一旦检测到活动项目变化，自动将「范围」下拉框切到该项目并展示对应插件列表。
  */
 async function syncActiveProjectSilently() {
   if (isLoading || isSyncingSilent || document.hidden) return;
@@ -266,7 +269,6 @@ async function syncActiveProjectSilently() {
 
     const nextActive = nextState.activeProjectId || "global";
     if (lastActiveProjectId !== null && nextActive !== lastActiveProjectId) {
-      // 宿主切换了项目或切回了非项目对话 -> 自动切到新范围
       lastActiveProjectId = nextActive;
       selectedScope = nextActive;
       const switched = await app.callServerTool({
@@ -276,7 +278,7 @@ async function syncActiveProjectSilently() {
       if (switched?.structuredContent?.state) {
         renderState(switched.structuredContent.state);
       }
-    } else if (nextActive !== selectedScope && lastActiveProjectId === null) {
+    } else if (lastActiveProjectId === null) {
       renderState(nextState);
     }
   } catch {
@@ -287,7 +289,7 @@ async function syncActiveProjectSilently() {
 }
 
 refreshBtn.addEventListener("click", () => {
-  void refreshList(selectedScope, true);
+  void refreshList("", true);
 });
 
 scopeSelectEl.addEventListener("change", () => {
@@ -332,7 +334,7 @@ setInterval(() => {
   if (!document.hidden && initialDataReceived) {
     void syncActiveProjectSilently();
   }
-}, 2500);
+}, 1500);
 
 app.ontoolinput = () => {
   if (!currentState) summaryEl.textContent = "加载中…";

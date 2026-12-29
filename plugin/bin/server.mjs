@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.4.0
+ * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.5.0
  * - 全部工具均设置 _meta.ui.visibility = ["app"]，零 token 占用
- * - 2ms 级纯本地读取（零子进程冷启动阻塞），彻底告别黑屏与卡顿
- * - 实时同步用户插件与内置插件（含 Swarm）的启用状态
- * - 自动跟随当前活动项目（监听 roots/list_changed + 快速 roots/list 探测）
- * - 全局视图调用 agy plugin enable/disable，项目视图直接写入 .agents/plugins/ws-<name>/
+ * - 纯本地直读（无子进程冷启动），冷启动 < 10ms
+ * - 自动识别当前活动对话所属项目（MCP roots/_meta -> 本地会话索引 conversation_summaries.db + presence），
+ *   进入项目对话自动选中该项目，非项目对话自动选中「全局（普通对话默认）」
+ * - 完整识别用户插件、内置插件（含 Swarm）及项目自定义插件，项目开关直接写入 .agents/plugins/ws-<name>/
  */
 
 import fs from "node:fs";
@@ -14,6 +14,7 @@ import os from "node:os";
 import readline from "node:readline";
 import { execFile } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -46,8 +47,8 @@ const pendingOutbound = new Map();
 let cachedAgyBin = null;
 let cachedHtml = null;
 
-let projectRegistry = new Map();
-let globalPluginRegistry = new Map();
+let projectRegistry = new Map(); // proj:<id> -> { id, rawId, name, path, isCurrent }
+let globalPluginRegistry = new Map(); // pluginName -> { ... }
 let skillRegistry = new Map();
 let mcpRegistry = new Map();
 
@@ -93,7 +94,7 @@ async function refreshClientRootsFast() {
       clientRoots = parsed;
     }
   } catch {
-    // 150ms 内无响应则直接沿用已有 roots，绝不阻塞
+    // 150ms 内无响应则直接跳过，绝不阻塞
   }
 }
 
@@ -271,21 +272,37 @@ async function runAgy(args, timeoutMs = 10000) {
   return lastRes || { ok: false, code: "ENOENT", message: "agy not found", stdout: "", stderr: "" };
 }
 
-// -------------------- 本机 Antigravity 项目识别 --------------------
+// -------------------- 本机 Antigravity 项目识别 + 当前活动会话归属检测 --------------------
 
-function detectCurrentWorkspaceRoots() {
+function detectExplicitWorkspaceRoots(callMeta = null) {
   const homeKey = pathKey(os.homedir());
   const pluginRootKey = pathKey(PLUGIN_ROOT);
   const geminiConfigKey = pathKey(path.join(os.homedir(), ".gemini"));
   const candidates = [];
 
+  // 1. MCP call _meta（若宿主附带工作区信息）
+  if (callMeta && typeof callMeta === "object") {
+    const metaUris = [];
+    if (typeof callMeta.workspaceUri === "string") metaUris.push(callMeta.workspaceUri);
+    if (Array.isArray(callMeta.workspaceUris)) metaUris.push(...callMeta.workspaceUris);
+    if (typeof callMeta.cwd === "string") candidates.push(callMeta.cwd);
+    for (const u of metaUris) {
+      const p = uriToLocalPath(u);
+      if (p) candidates.push(p);
+    }
+  }
+
+  // 2. MCP roots/list
   for (const r of clientRoots) {
     if (r) candidates.push(r);
   }
+
+  // 3. 环境变量
   for (const envKey of ["ANTIGRAVITY_WORKSPACE", "WORKSPACE_FOLDER", "WORKSPACE_ROOT"]) {
     if (process.env[envKey]) candidates.push(process.env[envKey]);
   }
 
+  // 4. process.cwd（仅在明显为项目目录时采纳）
   const cwd = process.cwd();
   if (cwd) {
     const cwdKey = pathKey(cwd);
@@ -311,11 +328,114 @@ function detectCurrentWorkspaceRoots() {
   return unique;
 }
 
-function discoverAntigravityProjects() {
-  const currentRoots = detectCurrentWorkspaceRoots();
-  const currentKeys = new Set(currentRoots.map(pathKey));
-  const projectsDir = path.join(os.homedir(), ".gemini", "config", "projects");
+/**
+ * 通过只读查询 ~/.gemini/antigravity/conversation_summaries.db（约 1ms）
+ * 结合 presence/*.lock 时间戳，判断当前最近活跃的对话属于哪个项目（或普通非项目对话）。
+ */
+function detectActiveConversationProjectFromHostDb() {
+  const agyDir = path.join(os.homedir(), ".gemini", "antigravity");
+  const dbPath = path.join(agyDir, "conversation_summaries.db");
+  if (!existsFile(dbPath)) return null;
 
+  let db = null;
+  try {
+    db = new DatabaseSync(dbPath, { readOnly: true, timeout: 150 });
+    const rows = db
+      .prepare(
+        `SELECT conversation_id, project_id, workspace_uris, last_modified_time
+         FROM conversation_summaries
+         WHERE coalesce(parent_conversation_id, '') = ''
+           AND coalesce(killed, 0) = 0
+         ORDER BY last_modified_time DESC
+         LIMIT 20`
+      )
+      .all();
+
+    if (!rows || rows.length === 0) return null;
+
+    const byId = new Map();
+    for (const row of rows) {
+      byId.set(String(row.conversation_id), row);
+    }
+
+    // 默认取最近修改的顶层会话
+    let winner = rows[0];
+    let winnerMs = Date.parse(String(winner.last_modified_time || "")) || 0;
+
+    // 若某个会话的 presence/*.lock 更新时间比 last_modified_time 更近，说明刚打开或切换到了该会话
+    const presenceDir = path.join(agyDir, "presence");
+    if (existsDir(presenceDir)) {
+      try {
+        for (const ent of fs.readdirSync(presenceDir, { withFileTypes: true })) {
+          if (!ent.isFile() || !ent.name.endsWith(".lock")) continue;
+          const cid = ent.name.slice(0, -".lock".length);
+          const matchedRow = byId.get(cid);
+          if (!matchedRow) continue;
+          const st = fs.statSync(path.join(presenceDir, ent.name));
+          if (st.mtimeMs > winnerMs + 1000) {
+            winner = matchedRow;
+            winnerMs = st.mtimeMs;
+          }
+        }
+      } catch {
+        // 忽略
+      }
+    }
+
+    const rawProjectId = String(winner.project_id || "").trim();
+    let workspacePath = "";
+    if (winner.workspace_uris) {
+      try {
+        const uris = JSON.parse(String(winner.workspace_uris));
+        if (Array.isArray(uris) && typeof uris[0] === "string") {
+          const local = uriToLocalPath(uris[0]);
+          if (local && existsDir(local)) workspacePath = normalizePath(local);
+        }
+      } catch {
+        // 忽略
+      }
+    }
+
+    if (!rawProjectId || rawProjectId === "outside-of-project") {
+      if (!workspacePath) {
+        return { isGlobal: true, rawProjectId: "", workspacePath: "" };
+      }
+    }
+    return { isGlobal: false, rawProjectId, workspacePath };
+  } catch {
+    return null;
+  } finally {
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // 忽略
+      }
+    }
+  }
+}
+
+function discoverAntigravityProjects(callMeta = null) {
+  const explicitRoots = detectExplicitWorkspaceRoots(callMeta);
+  const explicitProjectId =
+    (callMeta && typeof callMeta.projectId === "string" && callMeta.projectId.trim()) ||
+    (process.env.ANTIGRAVITY_PROJECT_ID || "").trim();
+
+  // 若宿主未显式传 roots/env，则用 1ms 本地会话索引识别当前活动对话所属项目
+  let dbActive = null;
+  if (explicitRoots.length === 0 && !explicitProjectId) {
+    dbActive = detectActiveConversationProjectFromHostDb();
+  }
+
+  const activeRoots = [...explicitRoots];
+  if (dbActive && !dbActive.isGlobal && dbActive.workspacePath) {
+    activeRoots.push(dbActive.workspacePath);
+  }
+  const activePathKeys = new Set(activeRoots.map(pathKey));
+  const activeRawProjectId =
+    explicitProjectId || (dbActive && !dbActive.isGlobal ? dbActive.rawProjectId : "");
+
+  const projectsDir = path.join(os.homedir(), ".gemini", "config", "projects");
   const discovered = [];
   const seenPathKeys = new Set();
 
@@ -352,13 +472,18 @@ function discoverAntigravityProjects() {
         if (seenPathKeys.has(key)) continue;
         seenPathKeys.add(key);
 
-        const id = `proj:${doc.id || ent.name.replace(/\.json$/i, "")}`;
+        const rawId = String(doc.id || ent.name.replace(/\.json$/i, "")).trim();
+        const id = `proj:${rawId}`;
         const name = (doc.name && String(doc.name).trim()) || path.basename(folderPath) || folderPath;
+        const isCurrent =
+          activePathKeys.has(key) || (Boolean(activeRawProjectId) && rawId === activeRawProjectId);
+
         discovered.push({
           id,
+          rawId,
           name,
           path: folderPath,
-          isCurrent: currentKeys.has(key),
+          isCurrent,
           mtimeMs: stat.mtimeMs,
         });
       } catch {
@@ -367,12 +492,14 @@ function discoverAntigravityProjects() {
     }
   }
 
-  currentRoots.forEach((rootPath, idx) => {
+  // 若当前工作区不在 projects/*.json 中，也补充进项目列表
+  activeRoots.forEach((rootPath, idx) => {
     const key = pathKey(rootPath);
     if (seenPathKeys.has(key)) return;
     seenPathKeys.add(key);
     discovered.push({
       id: `proj:workspace-${idx}`,
+      rawId: `workspace-${idx}`,
       name: path.basename(rootPath) || rootPath,
       path: rootPath,
       isCurrent: true,
@@ -548,20 +675,37 @@ function scanStandaloneMcpsForScope(targetProject) {
   });
 }
 
-// -------------------- 2ms 级纯本地插件扫描（含 Swarm 实时状态） --------------------
+// -------------------- 2ms 级纯本地插件扫描（含 Swarm 与项目自定义插件） --------------------
 
-function buildPluginBadgeLabel(skillCount, mcpCount, isBuiltin) {
+function buildPluginBadgeLabel(skillCount, mcpCount, isBuiltin, isProjectOnly = false) {
   const parts = [];
   if (skillCount > 0) parts.push(`${skillCount} Skill`);
   if (mcpCount > 0) parts.push(`${mcpCount} MCP`);
   if (parts.length > 0) return parts.join(" · ");
+  if (isProjectOnly) return "项目插件";
   return isBuiltin ? "内置插件" : "插件";
 }
 
-/**
- * 只读解析 ~/.gemini/config/config.json 中的插件启用覆盖表（绝不写入），
- * 用于毫秒级同步包含内置插件（如 Swarm）在内的真实开关状态。
- */
+function countPluginContents(pluginDir) {
+  let skillCount = 0;
+  const pSkillsDir = path.join(pluginDir, "skills");
+  if (existsDir(pSkillsDir)) {
+    try {
+      skillCount = fs
+        .readdirSync(pSkillsDir, { withFileTypes: true })
+        .filter((d) => !d.name.startsWith(".") && d.isDirectory()).length;
+    } catch {
+      // 忽略
+    }
+  }
+  let mcpCount = 0;
+  const cfg = readMcpConfigFile(path.join(pluginDir, "mcp_config.json"));
+  if (cfg && cfg.mcpServers && typeof cfg.mcpServers === "object") {
+    mcpCount = Object.keys(cfg.mcpServers).length;
+  }
+  return { skillCount, mcpCount };
+}
+
 function readPluginEnablementOverrides() {
   const overrides = new Map();
   const cfgPath = path.join(os.homedir(), ".gemini", "config", "config.json");
@@ -579,7 +723,7 @@ function readPluginEnablementOverrides() {
       }
     }
   } catch {
-    // 忽略只读失败
+    // 忽略
   }
   return overrides;
 }
@@ -615,31 +759,11 @@ function scanGlobalPluginCatalogSync() {
         if (name === SELF_PLUGIN_NAME || seen.has(name)) continue;
         seen.add(name);
 
-        let skillCount = 0;
-        const pSkillsDir = path.join(fullPath, "skills");
-        if (existsDir(pSkillsDir)) {
-          try {
-            skillCount = fs
-              .readdirSync(pSkillsDir, { withFileTypes: true })
-              .filter((d) => !d.name.startsWith(".") && d.isDirectory()).length;
-          } catch {
-            // 忽略
-          }
-        }
+        const { skillCount, mcpCount } = countPluginContents(fullPath);
 
-        let mcpCount = 0;
-        const cfg = readMcpConfigFile(path.join(fullPath, "mcp_config.json"));
-        if (cfg && cfg.mcpServers && typeof cfg.mcpServers === "object") {
-          mcpCount = Object.keys(cfg.mcpServers).length;
-        }
-
-        // Antigravity 优先级：config.json 中按目录名记录的开关 > plugin.json 的 disabled 字段
         let enabled = !Boolean(manifest.disabled);
-        if (overrides.has(ent.name)) {
-          enabled = overrides.get(ent.name);
-        } else if (overrides.has(name)) {
-          enabled = overrides.get(name);
-        }
+        if (overrides.has(ent.name)) enabled = overrides.get(ent.name);
+        else if (overrides.has(name)) enabled = overrides.get(name);
 
         records.push({
           id: `plugin:${name}`,
@@ -656,7 +780,7 @@ function scanGlobalPluginCatalogSync() {
           kind: "plugin",
         });
       } catch {
-        // 忽略损坏清单
+        // 忽略
       }
     }
   }
@@ -668,60 +792,98 @@ function scanGlobalPluginCatalogSync() {
   return records;
 }
 
-function readProjectPluginNames(projectPath) {
-  const pluginsDir = path.join(projectPath, ".agents", "plugins");
-  const enabledNames = new Set();
-  if (!existsDir(pluginsDir)) return enabledNames;
+function scanProjectLocalPlugins(projectPath) {
+  const activeNames = new Set();
+  const extraPlugins = new Map();
 
-  let entries = [];
-  try {
-    entries = fs.readdirSync(pluginsDir, { withFileTypes: true });
-  } catch {
-    return enabledNames;
-  }
-
-  for (const ent of entries) {
-    if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
-    const fullPath = path.join(pluginsDir, ent.name);
-    const manifestPath = path.join(fullPath, "plugin.json");
-    let manifestName = "";
-    if (existsFile(manifestPath)) {
-      try {
-        const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
-        if (manifest && typeof manifest.name === "string" && manifest.name.trim()) {
-          manifestName = manifest.name.trim();
+  const scanDir = (dirPath, enabled) => {
+    if (!existsDir(dirPath)) return;
+    let entries = [];
+    try {
+      entries = fs.readdirSync(dirPath, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (ent.name.startsWith(".") || !ent.isDirectory()) continue;
+      const fullPath = path.join(dirPath, ent.name);
+      const manifestPath = path.join(fullPath, "plugin.json");
+      let manifestName = "";
+      if (existsFile(manifestPath)) {
+        try {
+          const manifest = parseJsonc(fs.readFileSync(manifestPath, "utf8"));
+          if (manifest && typeof manifest.name === "string" && manifest.name.trim()) {
+            manifestName = manifest.name.trim();
+          }
+        } catch {
+          // 忽略
         }
-      } catch {
-        // 忽略
+      }
+      const strippedDir = ent.name.startsWith(WS_PLUGIN_PREFIX)
+        ? ent.name.slice(WS_PLUGIN_PREFIX.length)
+        : ent.name;
+      const resolvedName = manifestName || strippedDir;
+      if (!resolvedName || resolvedName === SELF_PLUGIN_NAME) continue;
+
+      if (enabled) {
+        activeNames.add(resolvedName);
+        if (strippedDir) activeNames.add(strippedDir);
+      }
+
+      if (!globalPluginRegistry.has(resolvedName) && !extraPlugins.has(resolvedName)) {
+        const { skillCount, mcpCount } = countPluginContents(fullPath);
+        extraPlugins.set(resolvedName, {
+          name: resolvedName,
+          dirName: ent.name,
+          enabled,
+          skillCount,
+          mcpCount,
+          sourceLabel: buildPluginBadgeLabel(skillCount, mcpCount, false, true),
+        });
       }
     }
-    const strippedDir = ent.name.startsWith(WS_PLUGIN_PREFIX)
-      ? ent.name.slice(WS_PLUGIN_PREFIX.length)
-      : ent.name;
-    if (manifestName) enabledNames.add(manifestName);
-    if (strippedDir) enabledNames.add(strippedDir);
-  }
-  return enabledNames;
+  };
+
+  scanDir(path.join(projectPath, ".agents", "plugins"), true);
+  scanDir(path.join(projectPath, ".agents", "plugins-disabled"), false);
+  return { activeNames, extraPlugins };
 }
 
 function buildPluginsForProject(project, globalPlugins) {
-  const enabledInProject = readProjectPluginNames(project.path);
-  return globalPlugins.map((gp) => ({
+  const { activeNames, extraPlugins } = scanProjectLocalPlugins(project.path);
+
+  const list = globalPlugins.map((gp) => ({
     id: `proj-plugin:${project.id}:${gp.name}`,
     name: gp.name,
     pluginName: gp.name,
-    enabled: enabledInProject.has(gp.name),
+    enabled: activeNames.has(gp.name),
     skillCount: gp.skillCount,
     mcpCount: gp.mcpCount,
     source: "project",
     sourceLabel: gp.sourceLabel,
     kind: "project-plugin",
   }));
+
+  for (const extra of extraPlugins.values()) {
+    list.push({
+      id: `proj-plugin:${project.id}:${extra.name}`,
+      name: extra.name,
+      pluginName: extra.name,
+      enabled: extra.enabled,
+      skillCount: extra.skillCount,
+      mcpCount: extra.mcpCount,
+      source: "project",
+      sourceLabel: extra.sourceLabel,
+      kind: "project-plugin",
+    });
+  }
+
+  return list;
 }
 
 // -------------------- 汇总扫描（毫秒级返回 + 自动跟随当前项目） --------------------
 
-async function scanAll({ scope = "", refreshRoots = false } = {}) {
+async function scanAll({ scope = "", refreshRoots = false, callMeta = null } = {}) {
   if (refreshRoots) {
     await refreshClientRootsFast();
   }
@@ -729,8 +891,8 @@ async function scanAll({ scope = "", refreshRoots = false } = {}) {
   skillRegistry = new Map();
   mcpRegistry = new Map();
 
-  const projects = discoverAntigravityProjects();
   const globalPlugins = scanGlobalPluginCatalogSync();
+  const projects = discoverAntigravityProjects(callMeta);
 
   const currentProj = projects.find((p) => p.isCurrent) || null;
   const activeProjectId = currentProj ? currentProj.id : "global";
@@ -769,12 +931,15 @@ async function scanAll({ scope = "", refreshRoots = false } = {}) {
   return {
     selectedScope,
     activeProjectId,
-    projects: projects.map((p) => ({
-      id: p.id,
-      name: p.name,
-      isCurrent: p.isCurrent,
-      enabledCount: readProjectPluginNames(p.path).size,
-    })),
+    projects: projects.map((p) => {
+      const { activeNames } = scanProjectLocalPlugins(p.path);
+      return {
+        id: p.id,
+        name: p.name,
+        isCurrent: p.isCurrent,
+        enabledCount: activeNames.size,
+      };
+    }),
     summary: {
       enabledPlugins,
       totalPlugins: plugins.length,
@@ -925,37 +1090,41 @@ function copyPluginDirClean(srcDir, destDir) {
 }
 
 async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
-  if (projectRegistry.size === 0) discoverAntigravityProjects();
   if (globalPluginRegistry.size === 0) scanGlobalPluginCatalogSync();
+  if (projectRegistry.size === 0) discoverAntigravityProjects();
 
   const project = projectRegistry.get(projectId);
   if (!project || !existsDir(project.path)) {
     return { ok: false, error: "未找到该项目目录，已自动刷新。", state: await scanAll({ scope: "global" }) };
   }
-
-  const pluginInfo = globalPluginRegistry.get(pluginName);
-  if (!pluginInfo || pluginName === SELF_PLUGIN_NAME) {
-    return { ok: false, error: "未找到该插件。", state: await scanAll({ scope: projectId }) };
+  if (!pluginName || pluginName === SELF_PLUGIN_NAME) {
+    return { ok: false, error: "不支持切换此插件。", state: await scanAll({ scope: projectId }) };
   }
 
+  const pluginInfo = globalPluginRegistry.get(pluginName);
   const pluginsDir = path.join(project.path, ".agents", "plugins");
+  const disabledPluginsDir = path.join(project.path, ".agents", "plugins-disabled");
   const wsDestDir = path.join(pluginsDir, `${WS_PLUGIN_PREFIX}${pluginName}`);
   const plainDestDir = path.join(pluginsDir, pluginName);
+  const disabledPlainDir = path.join(disabledPluginsDir, pluginName);
 
   try {
     if (enabled) {
-      if (!pluginInfo.sourcePath || !existsDir(pluginInfo.sourcePath)) {
-        return { ok: false, error: `未找到插件 ${pluginName} 的本地源目录。`, state: await scanAll({ scope: projectId }) };
+      if (pluginInfo && pluginInfo.sourcePath && existsDir(pluginInfo.sourcePath)) {
+        if (existsDir(plainDestDir)) fs.rmSync(plainDestDir, { recursive: true, force: true });
+        copyPluginDirClean(pluginInfo.sourcePath, wsDestDir);
+      } else if (existsDir(disabledPlainDir)) {
+        moveDirectoryLossless(disabledPlainDir, plainDestDir);
+      } else {
+        return { ok: false, error: `未找到插件 ${pluginName} 的源目录。`, state: await scanAll({ scope: projectId }) };
       }
-      if (existsDir(plainDestDir)) fs.rmSync(plainDestDir, { recursive: true, force: true });
-      copyPluginDirClean(pluginInfo.sourcePath, wsDestDir);
     } else {
       if (fs.existsSync(wsDestDir)) fs.rmSync(wsDestDir, { recursive: true, force: true });
       if (fs.existsSync(plainDestDir)) {
-        if (pluginInfo.sourcePath && existsDir(pluginInfo.sourcePath)) {
+        if (pluginInfo && pluginInfo.sourcePath && existsDir(pluginInfo.sourcePath)) {
           fs.rmSync(plainDestDir, { recursive: true, force: true });
         } else {
-          moveDirectoryLossless(plainDestDir, path.join(project.path, ".agents", "plugins-disabled", pluginName));
+          moveDirectoryLossless(plainDestDir, disabledPlainDir);
         }
       }
     }
@@ -966,8 +1135,8 @@ async function handleToggleProjectPlugin(projectId, pluginName, enabled) {
 }
 
 async function handleDisableAllProjectPlugins(projectId) {
-  if (projectRegistry.size === 0) discoverAntigravityProjects();
   if (globalPluginRegistry.size === 0) scanGlobalPluginCatalogSync();
+  if (projectRegistry.size === 0) discoverAntigravityProjects();
 
   const project = projectRegistry.get(projectId);
   if (!project || !existsDir(project.path)) {
@@ -975,13 +1144,16 @@ async function handleDisableAllProjectPlugins(projectId) {
   }
 
   const pluginsDir = path.join(project.path, ".agents", "plugins");
+  const disabledPluginsDir = path.join(project.path, ".agents", "plugins-disabled");
   try {
     if (existsDir(pluginsDir)) {
       for (const ent of fs.readdirSync(pluginsDir, { withFileTypes: true })) {
-        if (!ent.isDirectory()) continue;
+        if (!ent.isDirectory() || ent.name.startsWith(".")) continue;
         const fullPath = path.join(pluginsDir, ent.name);
         if (ent.name.startsWith(WS_PLUGIN_PREFIX) || globalPluginRegistry.has(ent.name)) {
           fs.rmSync(fullPath, { recursive: true, force: true });
+        } else {
+          moveDirectoryLossless(fullPath, path.join(disabledPluginsDir, ent.name));
         }
       }
     }
@@ -1116,7 +1288,7 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.4.0" },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.5.0" },
       });
       try {
         readAppHtml();
@@ -1176,9 +1348,10 @@ async function handleRequest(msg) {
     case "tools/call": {
       const name = params?.name;
       const args = params?.arguments || {};
+      const callMeta = params?._meta || msg?._meta || null;
       try {
         if (name === "open_panel") {
-          const state = await scanAll({ scope: "", refreshRoots: true });
+          const state = await scanAll({ scope: "", refreshRoots: true, callMeta });
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
@@ -1188,7 +1361,7 @@ async function handleRequest(msg) {
         if (name === "list_items") {
           const scope = typeof args.scope === "string" ? args.scope : "";
           const refreshRoots = Boolean(args.refreshRoots);
-          const state = await scanAll({ scope, refreshRoots });
+          const state = await scanAll({ scope, refreshRoots, callMeta });
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
