@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.6.0
+ * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.8.0
  * - 全部工具均设置 _meta.ui.visibility = ["app"]，零 token 占用
- * - 纯本地毫秒级直读，精准识别新建对话选定的项目工作区、项目草稿会话与已有对话所属项目
- * - 全机汇聚全部插件（全局插件 + 内置插件 Swarm + 各项目自定义插件如 AWS）与独立 Skill
- * - 支持在面板内手动导入/新建插件与独立 Skill，并支持调用系统原生文件夹/文件选择器
+ * - 固定 A-Z 首字母排序，绝不因开关状态上下跳动
+ * - 服务端缓存宿主主题变量 + 首帧 SSR 直出，消除切换闪烁
+ * - 支持安全删除用户插件与独立 Skill（内置插件与自身受保护）
  */
 
 import fs from "node:fs";
@@ -57,6 +57,8 @@ let skillRegistry = new Map(); // id -> { ... }
 let mcpRegistry = new Map(); // id -> { ... }
 let cachedSummariesDb = null;
 let cachedSummariesDbPath = "";
+let cachedHostTheme = "";
+let cachedHostVars = {};
 
 // app_storage.json 与 annotations 增量状态追踪（用于毫秒级捕捉新建对话切换项目工作区）
 let appStorageCache = {
@@ -163,6 +165,46 @@ function normalizePath(p) {
 function pathKey(p) {
   const norm = normalizePath(p);
   return process.platform === "win32" ? norm.toLowerCase() : norm;
+}
+
+function compareAlphaAZ(aName, bName) {
+  const a = String(aName || "").trim();
+  const b = String(bName || "").trim();
+  const aAscii = /^[A-Za-z0-9]/.test(a);
+  const bAscii = /^[A-Za-z0-9]/.test(b);
+  if (aAscii !== bAscii) return aAscii ? -1 : 1;
+  const locale = aAscii ? "en" : "zh-CN";
+  const cmp = a.localeCompare(b, locale, { sensitivity: "base", numeric: true });
+  if (cmp !== 0) return cmp;
+  return a.localeCompare(b, "en");
+}
+
+function isPathInsideDir(targetPath, parentDir) {
+  if (!targetPath || !parentDir) return false;
+  const normTarget = normalizePath(targetPath);
+  const normParent = normalizePath(parentDir);
+  if (!normTarget || !normParent || pathKey(normTarget) === pathKey(normParent)) return false;
+  const rel = path.relative(normParent, normTarget);
+  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+}
+
+function updateHostThemeCache(hostTheme, hostVars) {
+  if (hostTheme === "dark" || hostTheme === "light") {
+    cachedHostTheme = hostTheme;
+  }
+  if (hostVars && typeof hostVars === "object" && !Array.isArray(hostVars)) {
+    const clean = {};
+    for (const [k, v] of Object.entries(hostVars)) {
+      if (typeof k !== "string" || typeof v !== "string") continue;
+      if (!/^--[a-zA-Z0-9-]+$/.test(k)) continue;
+      const val = v.trim();
+      if (!val || val.length > 200 || /[;{}<>]/.test(val)) continue;
+      clean[k] = val;
+    }
+    if (Object.keys(clean).length > 0) {
+      cachedHostVars = clean;
+    }
+  }
 }
 
 function existsDir(p) {
@@ -1008,11 +1050,7 @@ function discoverAntigravityProjects({ callMeta = null, panelToken = "", panelSi
     });
   });
 
-  discovered.sort((a, b) => {
-    if (a.isCurrent !== b.isCurrent) return a.isCurrent ? -1 : 1;
-    if (b.mtimeMs !== a.mtimeMs) return b.mtimeMs - a.mtimeMs;
-    return a.name.localeCompare(b.name, "zh-CN");
-  });
+  discovered.sort((a, b) => compareAlphaAZ(a.name, b.name));
 
   projectRegistry = new Map();
   projectByRawId = new Map();
@@ -1178,6 +1216,7 @@ function scanUnifiedPluginCatalog(projects = []) {
 
         records.push({
           id: `plugin:${name}`,
+          rowKey: `plugin:${name.toLowerCase()}`,
           name,
           pluginName: name,
           dirName: ent.name,
@@ -1185,6 +1224,7 @@ function scanUnifiedPluginCatalog(projects = []) {
           origin,
           isGlobalInstalled: true,
           isBuiltin,
+          deletable: !isBuiltin,
           enabled,
           globalEnabled: enabled,
           skillCount,
@@ -1233,6 +1273,7 @@ function scanUnifiedPluginCatalog(projects = []) {
           const { skillCount, mcpCount } = countPluginContents(fullPath);
           records.push({
             id: `plugin:${name}`,
+            rowKey: `plugin:${name.toLowerCase()}`,
             name,
             pluginName: name,
             dirName: ent.name,
@@ -1242,6 +1283,7 @@ function scanUnifiedPluginCatalog(projects = []) {
             originProjectName: proj.name,
             isGlobalInstalled: false,
             isBuiltin: false,
+            deletable: true,
             enabled: false, // 仅存在于项目目录时，全局默认视为未开启
             globalEnabled: false,
             skillCount,
@@ -1326,8 +1368,13 @@ function buildPluginsForProject(project, globalPlugins) {
 
   const list = globalPlugins.map((gp) => ({
     id: `proj-plugin:${project.id}:${gp.name}`,
+    rowKey: gp.rowKey || `plugin:${gp.name.toLowerCase()}`,
     name: gp.name,
     pluginName: gp.name,
+    origin: gp.origin,
+    originProjectName: gp.originProjectName || "",
+    isBuiltin: Boolean(gp.isBuiltin),
+    deletable: !gp.isBuiltin,
     enabled: activeNames.has(gp.name),
     globalEnabled: Boolean(gp.enabled),
     skillCount: gp.skillCount,
@@ -1340,8 +1387,13 @@ function buildPluginsForProject(project, globalPlugins) {
   for (const extra of extraPlugins.values()) {
     list.push({
       id: `proj-plugin:${project.id}:${extra.name}`,
+      rowKey: `plugin:${extra.name.toLowerCase()}`,
       name: extra.name,
       pluginName: extra.name,
+      origin: "project",
+      originProjectName: project.name,
+      isBuiltin: false,
+      deletable: true,
       enabled: extra.enabled,
       globalEnabled: false,
       skillCount: extra.skillCount,
@@ -1444,11 +1496,13 @@ function scanSkillPair({ scope, scopeLabel, rootKey, activeDir, disabledDirs, se
 
       results.push({
         id,
+        rowKey: `skill:${dedupeKey}`,
         dirName: ent.name,
         name: displayName,
         source: scope,
         sourceLabel: scopeLabel,
         kind: "standalone",
+        deletable: true,
         enabled,
         globalEnabled: globalActiveSkillLowers.has(dedupeKey),
       });
@@ -1509,11 +1563,13 @@ function scanStandaloneSkillsForScope(targetProject) {
       });
       list.push({
         id,
+        rowKey: `skill:${key}`,
         dirName: cat.dirName,
         name: cat.name,
         source: "global",
         sourceLabel: `来自 ${cat.originLabel}`,
         kind: "standalone",
+        deletable: true,
         enabled: false,
         globalEnabled: globalActiveSkillLowers.has(key),
       });
@@ -1550,11 +1606,13 @@ function scanStandaloneSkillsForScope(targetProject) {
       });
       list.push({
         id,
+        rowKey: `skill:${key}`,
         dirName: cat.dirName,
         name: cat.name,
         source: "project",
         sourceLabel: cat.originScope === "global" ? "全局库" : `来自 ${cat.originLabel}`,
         kind: "standalone",
+        deletable: true,
         enabled: false,
         globalEnabled: globalActiveSkillLowers.has(key),
       });
@@ -1582,10 +1640,12 @@ function scanMcpFile({ scope, scopeLabel, scopeKey, filePath }) {
 
     items.push({
       id,
+      rowKey: `mcp:${serverName.toLowerCase()}`,
       name: serverName,
       source: scope,
       sourceLabel: scopeLabel,
       kind: "standalone",
+      deletable: false,
       enabled,
     });
   }
@@ -1618,6 +1678,8 @@ async function scanAll({
   panelToken = "",
   panelSig = "",
   isMount = false,
+  followActive = false,
+  lastActiveProjectId = "",
 } = {}) {
   // 绝不阻塞等待 roots/list（避免每次切换面板空等 120ms 超时），后台静默刷新即可
   if (refreshRoots) {
@@ -1635,6 +1697,9 @@ async function scanAll({
   const activeProjectId = currentProj ? currentProj.id : "global";
 
   let selectedScope = scope;
+  if (followActive && lastActiveProjectId && activeProjectId !== lastActiveProjectId) {
+    selectedScope = activeProjectId;
+  }
   if (!selectedScope) {
     selectedScope = activeProjectId;
   }
@@ -1652,13 +1717,8 @@ async function scanAll({
   const mcps = scanStandaloneMcpsForScope(targetProject);
 
   const isProjectView = Boolean(targetProject);
-  const sortItems = (arr) =>
-    arr.sort((a, b) => {
-      const aOn = Boolean(a.enabled) || (isProjectView && Boolean(a.globalEnabled));
-      const bOn = Boolean(b.enabled) || (isProjectView && Boolean(b.globalEnabled));
-      if (aOn !== bOn) return aOn ? -1 : 1;
-      return a.name.localeCompare(b.name, "zh-CN");
-    });
+  // 严格固定按首字母 A-Z 排序，不随开启/关闭状态上下跳动，确保跨项目切换时各行原位平滑过渡
+  const sortItems = (arr) => arr.sort((a, b) => compareAlphaAZ(a.name, b.name));
 
   sortItems(plugins);
   sortItems(skills);
@@ -2656,6 +2716,183 @@ async function handlePackSkillsToPlugin(args = {}) {
   };
 }
 
+// -------------------- 安全删除插件与独立 Skill --------------------
+
+async function handleDeletePlugin({ pluginName = "", scope = "global" } = {}) {
+  const finalScope = scope || "global";
+  const targetName = String(pluginName || "").trim();
+  if (!targetName || targetName === SELF_PLUGIN_NAME) {
+    return { ok: false, error: "不支持删除快捷开关自身插件。", state: await scanAll({ scope: finalScope }) };
+  }
+  if (/[\\/]/.test(targetName) || targetName === "." || targetName === "..") {
+    return { ok: false, error: "无效的插件名称。", state: await scanAll({ scope: finalScope }) };
+  }
+
+  const projs = discoverAntigravityProjects();
+  scanUnifiedPluginCatalog(projs);
+  const pluginInfo = globalPluginRegistry.get(targetName);
+
+  if (pluginInfo && pluginInfo.isBuiltin) {
+    return {
+      ok: false,
+      error: `内置插件（${targetName}）随系统提供，不支持删除。`,
+      state: await scanAll({ scope: finalScope }),
+    };
+  }
+
+  const home = os.homedir();
+  const globalPluginsRoot = path.join(home, ".gemini", "config", "plugins");
+  let removedAny = false;
+
+  try {
+    // 1) 若为全局已安装插件，先尝试通过官方 agy CLI 卸载，再清理残余本地插件目录
+    if (pluginInfo && pluginInfo.isGlobalInstalled) {
+      await runAgy(["plugin", "disable", targetName], 8000);
+      const unRes = await runAgy(["plugin", "uninstall", targetName], 10000);
+      if (unRes.ok) removedAny = true;
+
+      const globalCandidates = [
+        pluginInfo.sourcePath,
+        path.join(globalPluginsRoot, pluginInfo.dirName || targetName),
+        path.join(globalPluginsRoot, targetName),
+      ];
+      for (const cand of globalCandidates) {
+        if (cand && isPathInsideDir(cand, globalPluginsRoot) && existsDir(cand)) {
+          fs.rmSync(cand, { recursive: true, force: true });
+          removedAny = true;
+        }
+      }
+    } else if (pluginInfo && pluginInfo.sourcePath && existsDir(pluginInfo.sourcePath)) {
+      // 仅存于项目目录的自有插件（例如 AWS 项目下的 aws-skills-project）
+      const allowedProjParents = projs.flatMap((p) => [
+        path.join(p.path, ".agents", "plugins"),
+        path.join(p.path, ".agents", "plugins-disabled"),
+      ]);
+      if (allowedProjParents.some((parent) => isPathInsideDir(pluginInfo.sourcePath, parent))) {
+        fs.rmSync(pluginInfo.sourcePath, { recursive: true, force: true });
+        removedAny = true;
+      }
+    }
+
+    // 2) 同步清理各项目 .agents/plugins/ 与 .agents/plugins-disabled/ 下的镜像副本或同名项目插件目录
+    for (const proj of projs) {
+      const projPluginsDir = path.join(proj.path, ".agents", "plugins");
+      const projDisabledDir = path.join(proj.path, ".agents", "plugins-disabled");
+      const dirsToCheck = [
+        { parent: projPluginsDir, child: path.join(projPluginsDir, `${WS_PLUGIN_PREFIX}${targetName}`) },
+        { parent: projPluginsDir, child: path.join(projPluginsDir, targetName) },
+        { parent: projDisabledDir, child: path.join(projDisabledDir, `${WS_PLUGIN_PREFIX}${targetName}`) },
+        { parent: projDisabledDir, child: path.join(projDisabledDir, targetName) },
+      ];
+      if (pluginInfo && pluginInfo.dirName && pluginInfo.dirName !== targetName) {
+        dirsToCheck.push(
+          { parent: projPluginsDir, child: path.join(projPluginsDir, pluginInfo.dirName) },
+          { parent: projDisabledDir, child: path.join(projDisabledDir, pluginInfo.dirName) }
+        );
+      }
+      for (const { parent, child } of dirsToCheck) {
+        if (isPathInsideDir(child, parent) && existsDir(child)) {
+          fs.rmSync(child, { recursive: true, force: true });
+          removedAny = true;
+        }
+      }
+    }
+
+    if (!removedAny) {
+      return {
+        ok: false,
+        error: `未找到可删除的插件「${targetName}」，已自动刷新列表。`,
+        state: await scanAll({ scope: finalScope }),
+      };
+    }
+
+    return {
+      ok: true,
+      message: `已删除插件「${targetName}」`,
+      state: await scanAll({ scope: finalScope }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `删除插件失败：${err.message}`,
+      state: await scanAll({ scope: finalScope }),
+    };
+  }
+}
+
+async function handleDeleteSkill({ id = "", dirName = "", scope = "global" } = {}) {
+  const finalScope = scope || "global";
+  const projs = discoverAntigravityProjects();
+  scanUnifiedStandaloneSkillCatalog(projs);
+
+  let resolvedDirName = String(dirName || "").trim();
+  if (!resolvedDirName && id) {
+    const reg = skillRegistry.get(id);
+    if (reg?.dirName) resolvedDirName = reg.dirName;
+  }
+  if (!resolvedDirName || /[\\/]/.test(resolvedDirName) || resolvedDirName === "." || resolvedDirName === "..") {
+    return {
+      ok: false,
+      error: "未找到该独立 Skill，请先刷新列表。",
+      state: await scanAll({ scope: finalScope }),
+    };
+  }
+
+  const home = os.homedir();
+  const allowedRoots = [
+    path.join(home, ".gemini", "config", "skills"),
+    path.join(home, ".gemini", "config", "skills-disabled"),
+    path.join(home, ".agents", "skills"),
+    path.join(home, ".agents", "skills-disabled"),
+    path.join(home, ".agents", "skills.disabled"),
+    ...projs.flatMap((p) => [
+      path.join(p.path, ".agents", "skills"),
+      path.join(p.path, ".agents", "skills-disabled"),
+    ]),
+  ];
+
+  let removedCount = 0;
+  try {
+    const targetLower = resolvedDirName.toLowerCase();
+    for (const root of allowedRoots) {
+      if (!existsDir(root)) continue;
+      let entries = [];
+      try {
+        entries = fs.readdirSync(root, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (ent.name.toLowerCase() !== targetLower) continue;
+        const cand = path.join(root, ent.name);
+        if (!isPathInsideDir(cand, root)) continue;
+        fs.rmSync(cand, { recursive: true, force: true });
+        removedCount++;
+      }
+    }
+
+    if (removedCount === 0) {
+      return {
+        ok: false,
+        error: `未找到独立 Skill「${resolvedDirName}」，已自动刷新列表。`,
+        state: await scanAll({ scope: finalScope }),
+      };
+    }
+
+    return {
+      ok: true,
+      message: `已删除独立 Skill「${resolvedDirName}」`,
+      state: await scanAll({ scope: finalScope }),
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: `删除独立 Skill 失败：${err.message}`,
+      state: await scanAll({ scope: finalScope }),
+    };
+  }
+}
+
 // -------------------- 服务端首帧预渲染（SSR）：0ms 直出真实画面，零黑屏闪烁 --------------------
 
 function escapeHtml(raw) {
@@ -2698,6 +2935,9 @@ function renderSsrScopeOptions(state) {
 const SSR_LOCK_ICON_SVG =
   '<svg class="toggle-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
 
+const SSR_DELETE_ICON_SVG =
+  '<svg class="delete-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
+
 function renderSsrItemRows(items, category, selectedScope, emptyText) {
   if (!Array.isArray(items) || items.length === 0) {
     return emptyText ? `<div class="empty-hint">${escapeHtml(emptyText)}</div>` : "";
@@ -2710,14 +2950,22 @@ function renderSsrItemRows(items, category, selectedScope, emptyText) {
       const isChecked = isGlobalLocked || Boolean(item.enabled);
       const rowCls = isChecked ? "item-row" : "item-row is-disabled";
       const safeId = escapeHtml(item.id || "");
+      const safeKey = escapeHtml(item.rowKey || `${category}:${String(item.name || "").toLowerCase()}`);
       const safeName = escapeHtml(item.name || "");
       const safeSource = escapeHtml(item.source || "plugin");
       const safeLabel = escapeHtml(item.sourceLabel || "");
+      const canDelete = (category === "plugin" || category === "skill") && item.deletable !== false;
+      const deleteBtnHtml = canDelete
+        ? `<button type="button" class="delete-btn" data-action="delete-item" data-id="${safeId}" data-key="${safeKey}" data-category="${category}" aria-label="${escapeHtml(
+            `删除 ${item.name}`
+          )}" title="${escapeHtml(`删除 ${item.name}`)}">${SSR_DELETE_ICON_SVG}</button>`
+        : "";
+      const showGlobalBtn = !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked;
       const globalBtnHtml =
-        !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked
-          ? `<button type="button" class="global-pill-btn" data-action="toggle-global" data-id="${safeId}" data-category="${category}" title="${escapeHtml(
-              `一键全局开启 ${item.name}（所有对话与项目生效）`
-            )}">全局</button>`
+        category === "plugin" || category === "skill"
+          ? `<button type="button" class="global-pill-btn${showGlobalBtn ? "" : " is-collapsed"}" data-action="toggle-global" data-id="${safeId}" data-key="${safeKey}" data-category="${category}"${
+              showGlobalBtn ? "" : ' tabindex="-1" aria-hidden="true"'
+            } title="${escapeHtml(`一键全局开启 ${item.name}（所有对话与项目生效）`)}">全局</button>`
           : "";
       const switchTitle = isGlobalLocked
         ? "已在全局开启并锁定（如需关闭请将范围切换至「全局」）"
@@ -2726,16 +2974,21 @@ function renderSsrItemRows(items, category, selectedScope, emptyText) {
           : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
       const switchCls = isGlobalLocked ? "toggle-switch is-locked" : "toggle-switch";
       const lockedAttrs = isGlobalLocked ? ' disabled aria-disabled="true"' : "";
-      const thumbInner = isGlobalLocked ? SSR_LOCK_ICON_SVG : "";
       const ariaLabel = isGlobalLocked
         ? `${item.name} 已全局开启并锁定`
         : `${isChecked ? "关闭" : "开启"} ${item.name}`;
 
-      return `<div class="${rowCls}" data-id="${safeId}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${globalBtnHtml}<button type="button" class="${switchCls}" data-action="toggle-scope" data-id="${safeId}" data-category="${category}" role="switch" aria-checked="${isChecked ? "true" : "false"}"${lockedAttrs} aria-label="${escapeHtml(
+      return `<div class="${rowCls}" data-id="${safeId}" data-key="${safeKey}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${deleteBtnHtml}${globalBtnHtml}<button type="button" class="${switchCls}" data-action="toggle-scope" data-id="${safeId}" data-key="${safeKey}" data-category="${category}" role="switch" aria-checked="${isChecked ? "true" : "false"}"${lockedAttrs} aria-label="${escapeHtml(
         ariaLabel
-      )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb">${thumbInner}</span></button></div></div>`;
+      )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb">${SSR_LOCK_ICON_SVG}</span></button></div></div>`;
     })
     .join("");
+}
+
+function renderSsrHostVarsCss() {
+  const entries = Object.entries(cachedHostVars);
+  if (entries.length === 0) return "";
+  return `:root{${entries.map(([k, v]) => `${k}:${v}`).join(";")}}`;
 }
 
 function renderSsrAppHtml(templateHtml, state) {
@@ -2746,8 +2999,11 @@ function renderSsrAppHtml(templateHtml, state) {
   const canDisableAll =
     typeof s.canDisableAllPlugins === "boolean" ? s.canDisableAllPlugins : (s.enabledPlugins ?? 0) > 0;
   const safeJson = JSON.stringify(state).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+  const htmlThemeAttr = cachedHostTheme ? ` data-theme="${escapeHtml(cachedHostTheme)}"` : "";
 
   return templateHtml
+    .replace("<!--QT_SSR_HTML_ATTR-->", () => htmlThemeAttr)
+    .replace("/*QT_SSR_HOST_VARS*/", () => renderSsrHostVarsCss())
     .replace("<!--QT_SSR_SUMMARY-->", () => escapeHtml(renderSsrSummaryText(s)))
     .replace("<!--QT_SSR_SCOPE_OPTIONS-->", () => renderSsrScopeOptions(state))
     .replace("<!--QT_SSR_PLUGINS_COUNT-->", () => `${Math.max(0, s.enabledPlugins ?? 0)}/${Math.max(0, s.totalPlugins ?? 0)}`)
@@ -2794,8 +3050,12 @@ const TOOLS = [
         scope: { type: "string" },
         refreshRoots: { type: "boolean" },
         isMount: { type: "boolean" },
+        followActive: { type: "boolean" },
+        lastActiveProjectId: { type: "string" },
         panelToken: { type: "string" },
         panelSig: { type: "string" },
+        hostTheme: { type: "string" },
+        hostVars: { type: "object", additionalProperties: { type: "string" } },
       },
       additionalProperties: false,
     },
@@ -2955,6 +3215,36 @@ const TOOLS = [
     },
     _meta: { ui: { visibility: ["app"] } },
   },
+  {
+    name: "delete_plugin",
+    title: "删除插件",
+    description: "删除指定用户插件及其在各项目中的启用副本（内置插件受保护）。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        pluginName: { type: "string" },
+        scope: { type: "string" },
+      },
+      required: ["pluginName"],
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
+  {
+    name: "delete_skill",
+    title: "删除独立 Skill",
+    description: "删除指定的独立 Skill 本地目录。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        id: { type: "string" },
+        dirName: { type: "string" },
+        scope: { type: "string" },
+      },
+      additionalProperties: false,
+    },
+    _meta: { ui: { visibility: ["app"] } },
+  },
 ];
 
 function readAppHtml() {
@@ -2985,7 +3275,7 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.7.1" },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.8.0" },
       });
       try {
         readAppHtml();
@@ -3071,9 +3361,23 @@ async function handleRequest(msg) {
           const scope = typeof args.scope === "string" ? args.scope : "";
           const refreshRoots = Boolean(args.refreshRoots);
           const isMount = Boolean(args.isMount);
+          const followActive = Boolean(args.followActive);
+          const lastActiveProjectId = typeof args.lastActiveProjectId === "string" ? args.lastActiveProjectId : "";
           const panelToken = typeof args.panelToken === "string" ? args.panelToken : "";
           const panelSig = typeof args.panelSig === "string" ? args.panelSig : "";
-          const state = await scanAll({ scope, refreshRoots, callMeta, panelToken, panelSig, isMount });
+          if (args.hostTheme || args.hostVars) {
+            updateHostThemeCache(args.hostTheme, args.hostVars);
+          }
+          const state = await scanAll({
+            scope,
+            refreshRoots,
+            callMeta,
+            panelToken,
+            panelSig,
+            isMount,
+            followActive,
+            lastActiveProjectId,
+          });
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
@@ -3176,6 +3480,29 @@ async function handleRequest(msg) {
           const result = await handlePickLocalPath(args);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.path || "cancelled" : result.error || "选择失败" }],
+            structuredContent: result,
+          });
+          return;
+        }
+        if (name === "delete_plugin") {
+          const result = await handleDeletePlugin({
+            pluginName: String(args.pluginName || ""),
+            scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
+          });
+          sendResult(id, {
+            content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "删除失败" }],
+            structuredContent: result,
+          });
+          return;
+        }
+        if (name === "delete_skill") {
+          const result = await handleDeleteSkill({
+            id: String(args.id || ""),
+            dirName: String(args.dirName || ""),
+            scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
+          });
+          sendResult(id, {
+            content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "删除失败" }],
             structuredContent: result,
           });
           return;

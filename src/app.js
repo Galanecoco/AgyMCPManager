@@ -5,9 +5,11 @@ import {
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
 const STATE_VERSION = 3;
-const app = new App({ name: "quick-toggle", version: "1.7.1" }, {});
+const app = new App({ name: "quick-toggle", version: "1.8.0" }, {});
 const LOCK_ICON_SVG =
   '<svg class="toggle-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
+const DELETE_ICON_SVG =
+  '<svg class="delete-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
@@ -30,6 +32,11 @@ const packSkillsChecklistEl = document.getElementById("pack-skills-checklist");
 const mcpsSectionEl = document.getElementById("mcps-section");
 const mcpsCountEl = document.getElementById("mcps-count");
 const mcpsListEl = document.getElementById("mcps-list");
+const confirmModalEl = document.getElementById("confirm-modal");
+const confirmTitleEl = document.getElementById("confirm-title");
+const confirmDescEl = document.getElementById("confirm-desc");
+const confirmCancelBtn = document.getElementById("confirm-cancel-btn");
+const confirmOkBtn = document.getElementById("confirm-ok-btn");
 const toastEl = document.getElementById("toast");
 
 let currentState = null;
@@ -41,6 +48,10 @@ let isSyncingSilent = false;
 let isAppConnected = false;
 let toastTimer = null;
 let liveStateConfirmed = false;
+let pendingDeleteTarget = null;
+let pendingHostTheme = "";
+let pendingHostVars = null;
+let hostThemeSyncedSig = "";
 
 // 宿主回放的面板标识（仅用于给后端定位当前属于哪个会话/项目面板，绝不渲染过期旧快照）
 let capturedPanelToken = "";
@@ -116,13 +127,36 @@ function setRefreshing(loading, showSpinner = true) {
 
 function applyTheme(ctx) {
   if (!ctx) return;
+  let changed = false;
   if (ctx.theme) {
     applyDocumentTheme(ctx.theme);
     document.documentElement.setAttribute("data-theme", ctx.theme);
+    pendingHostTheme = ctx.theme;
+    changed = true;
   }
   if (ctx.styles?.variables) {
     applyHostStyleVariables(ctx.styles.variables);
+    pendingHostVars = ctx.styles.variables;
+    changed = true;
   }
+  if (changed) {
+    const nextSig = `${pendingHostTheme}|${JSON.stringify(pendingHostVars || {})}`;
+    if (nextSig === hostThemeSyncedSig) {
+      pendingHostTheme = "";
+      pendingHostVars = null;
+    }
+  }
+}
+
+function consumeHostThemeSyncArgs() {
+  if (!pendingHostTheme && !pendingHostVars) return {};
+  const out = {};
+  if (pendingHostTheme) out.hostTheme = pendingHostTheme;
+  if (pendingHostVars) out.hostVars = pendingHostVars;
+  hostThemeSyncedSig = `${pendingHostTheme}|${JSON.stringify(pendingHostVars || {})}`;
+  pendingHostTheme = "";
+  pendingHostVars = null;
+  return out;
 }
 
 function updateSummaryText(summary) {
@@ -152,40 +186,151 @@ function updateSummaryText(summary) {
   }
 }
 
-function renderScopeOptions(state) {
+function getItemRowKey(item, category) {
+  if (item.rowKey) return item.rowKey;
+  const base =
+    category === "plugin"
+      ? item.pluginName || item.name
+      : category === "skill"
+        ? item.dirName || item.name
+        : item.name;
+  return `${category}:${String(base || "").toLowerCase()}`;
+}
+
+/**
+ * 原位差量更新范围下拉选项（绝不 replaceChildren，避免闪烁或丢失焦点）
+ */
+function reconcileScopeOptions(state) {
   selectedScope = state.selectedScope || selectedScope || "global";
 
-  scopeSelectEl.replaceChildren();
-
-  const globalOpt = document.createElement("option");
-  globalOpt.value = "global";
-  globalOpt.textContent = "全局（普通对话默认）";
-  scopeSelectEl.appendChild(globalOpt);
-
+  const desired = [{ value: "global", label: "全局（普通对话默认）" }];
   const projects = Array.isArray(state.projects) ? state.projects : [];
   for (const proj of projects) {
-    const opt = document.createElement("option");
-    opt.value = proj.id;
     const suffixes = [];
     if (proj.isCurrent) suffixes.push("当前");
     if (proj.enabledCount > 0) suffixes.push(`已开 ${proj.enabledCount}`);
-    opt.textContent =
-      suffixes.length > 0 ? `项目：${proj.name}（${suffixes.join(" · ")}）` : `项目：${proj.name}`;
-    scopeSelectEl.appendChild(opt);
+    desired.push({
+      value: proj.id,
+      label: suffixes.length > 0 ? `项目：${proj.name}（${suffixes.join(" · ")}）` : `项目：${proj.name}`,
+    });
   }
 
-  scopeSelectEl.value = selectedScope;
+  const existingByVal = new Map();
+  for (const opt of [...scopeSelectEl.options]) {
+    existingByVal.set(opt.value, opt);
+  }
+  const desiredVals = new Set(desired.map((d) => d.value));
+  for (const [val, opt] of existingByVal.entries()) {
+    if (!desiredVals.has(val)) {
+      opt.remove();
+      existingByVal.delete(val);
+    }
+  }
+
+  for (let i = 0; i < desired.length; i++) {
+    const { value, label } = desired[i];
+    let opt = existingByVal.get(value);
+    if (!opt) {
+      opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+    } else if (opt.textContent !== label) {
+      opt.textContent = label;
+    }
+    const currentAt = scopeSelectEl.options[i];
+    if (currentAt !== opt) {
+      scopeSelectEl.insertBefore(opt, currentAt || null);
+    }
+  }
+
+  if (scopeSelectEl.value !== selectedScope) {
+    scopeSelectEl.value = selectedScope;
+  }
 }
 
-function createItemRow(item, category) {
+function patchItemRow(row, item, category) {
   const isGlobalScope = selectedScope === "global";
   const isGlobalLocked =
     !isGlobalScope && (category === "plugin" || category === "skill") && Boolean(item.globalEnabled);
   const isChecked = isGlobalLocked || Boolean(item.enabled);
+  const rowKey = getItemRowKey(item, category);
 
-  const row = document.createElement("div");
-  row.className = `item-row${isChecked ? "" : " is-disabled"}`;
   row.dataset.id = item.id || "";
+  row.dataset.key = rowKey;
+  row.dataset.category = category;
+  row.classList.toggle("is-disabled", !isChecked);
+
+  const nameSpan = row.querySelector(".item-name");
+  if (nameSpan && nameSpan.textContent !== item.name) {
+    nameSpan.textContent = item.name;
+    nameSpan.title = item.name;
+  }
+
+  const tagSpan = row.querySelector(".source-tag");
+  if (tagSpan) {
+    const nextTagCls = `source-tag source-${item.source || "plugin"}`;
+    if (tagSpan.className !== nextTagCls) tagSpan.className = nextTagCls;
+    if (tagSpan.textContent !== item.sourceLabel) tagSpan.textContent = item.sourceLabel;
+  }
+
+  const deleteBtn = row.querySelector(".delete-btn");
+  if (deleteBtn) {
+    deleteBtn.dataset.id = item.id || "";
+    deleteBtn.dataset.key = rowKey;
+    deleteBtn.dataset.category = category;
+    deleteBtn.setAttribute("aria-label", `删除 ${item.name}`);
+    deleteBtn.title = `删除 ${item.name}`;
+  }
+
+  const globalBtn = row.querySelector(".global-pill-btn");
+  if (globalBtn) {
+    const showGlobalBtn = !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked;
+    globalBtn.dataset.id = item.id || "";
+    globalBtn.dataset.key = rowKey;
+    globalBtn.dataset.category = category;
+    globalBtn.classList.toggle("is-collapsed", !showGlobalBtn);
+    if (showGlobalBtn) {
+      globalBtn.removeAttribute("tabindex");
+      globalBtn.removeAttribute("aria-hidden");
+      globalBtn.disabled = false;
+    } else {
+      globalBtn.setAttribute("tabindex", "-1");
+      globalBtn.setAttribute("aria-hidden", "true");
+    }
+    globalBtn.title = `一键全局开启 ${item.name}（所有对话与项目生效）`;
+  }
+
+  const toggleBtn = row.querySelector(".toggle-switch");
+  if (toggleBtn) {
+    const nextCheckedStr = isChecked ? "true" : "false";
+    toggleBtn.dataset.id = item.id || "";
+    toggleBtn.dataset.key = rowKey;
+    toggleBtn.dataset.category = category;
+    toggleBtn.classList.toggle("is-locked", isGlobalLocked);
+    toggleBtn.disabled = isGlobalLocked;
+    if (toggleBtn.getAttribute("aria-checked") !== nextCheckedStr) {
+      toggleBtn.setAttribute("aria-checked", nextCheckedStr);
+    }
+    if (isGlobalLocked) {
+      toggleBtn.setAttribute("aria-disabled", "true");
+      toggleBtn.setAttribute("aria-label", `${item.name} 已全局开启并锁定`);
+      toggleBtn.title = "已在全局开启并锁定（如需关闭请将范围切换至「全局」）";
+    } else {
+      toggleBtn.removeAttribute("aria-disabled");
+      toggleBtn.setAttribute("aria-label", `${isChecked ? "关闭" : "开启"} ${item.name}`);
+      toggleBtn.title = isGlobalScope
+        ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
+        : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+    }
+  }
+}
+
+function createItemRow(item, category) {
+  const rowKey = getItemRowKey(item, category);
+  const row = document.createElement("div");
+  row.className = "item-row";
+  row.dataset.id = item.id || "";
+  row.dataset.key = rowKey;
   row.dataset.category = category;
 
   const main = document.createElement("div");
@@ -197,7 +342,7 @@ function createItemRow(item, category) {
   nameSpan.title = item.name;
 
   const tagSpan = document.createElement("span");
-  tagSpan.className = `source-tag source-${item.source}`;
+  tagSpan.className = `source-tag source-${item.source || "plugin"}`;
   tagSpan.textContent = item.sourceLabel;
 
   main.appendChild(nameSpan);
@@ -206,56 +351,62 @@ function createItemRow(item, category) {
   const controls = document.createElement("div");
   controls.className = "item-controls";
 
-  // 在项目视图下，仅对尚未全局开启的插件/独立 Skill 显示「全局」一键开启按钮；
-  // 已全局开启的条目不展示文字提示，直接将右侧开关锁定在开启状态。
-  if (!isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked) {
+  if ((category === "plugin" || category === "skill") && item.deletable !== false) {
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "delete-btn";
+    deleteBtn.dataset.action = "delete-item";
+    deleteBtn.dataset.id = item.id || "";
+    deleteBtn.dataset.key = rowKey;
+    deleteBtn.dataset.category = category;
+    deleteBtn.innerHTML = DELETE_ICON_SVG;
+    controls.appendChild(deleteBtn);
+  }
+
+  if (category === "plugin" || category === "skill") {
     const globalBtn = document.createElement("button");
     globalBtn.type = "button";
     globalBtn.className = "global-pill-btn";
     globalBtn.dataset.action = "toggle-global";
     globalBtn.dataset.id = item.id || "";
+    globalBtn.dataset.key = rowKey;
     globalBtn.dataset.category = category;
     globalBtn.textContent = "全局";
-    globalBtn.title = `一键全局开启 ${item.name}（所有对话与项目生效）`;
     controls.appendChild(globalBtn);
   }
 
   const toggleBtn = document.createElement("button");
   toggleBtn.type = "button";
-  toggleBtn.className = `toggle-switch${isGlobalLocked ? " is-locked" : ""}`;
+  toggleBtn.className = "toggle-switch";
   toggleBtn.dataset.action = "toggle-scope";
   toggleBtn.dataset.id = item.id || "";
+  toggleBtn.dataset.key = rowKey;
   toggleBtn.dataset.category = category;
   toggleBtn.setAttribute("role", "switch");
-  toggleBtn.setAttribute("aria-checked", isChecked ? "true" : "false");
-  if (isGlobalLocked) {
-    toggleBtn.disabled = true;
-    toggleBtn.setAttribute("aria-disabled", "true");
-    toggleBtn.setAttribute("aria-label", `${item.name} 已全局开启并锁定`);
-    toggleBtn.title = `已在全局开启并锁定（如需关闭请将范围切换至「全局」）`;
-  } else {
-    toggleBtn.setAttribute("aria-label", `${isChecked ? "关闭" : "开启"} ${item.name}`);
-    toggleBtn.title = isGlobalScope
-      ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
-      : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
-  }
 
   const thumb = document.createElement("span");
   thumb.className = "toggle-thumb";
-  if (isGlobalLocked) {
-    thumb.innerHTML = LOCK_ICON_SVG;
-  }
+  thumb.innerHTML = LOCK_ICON_SVG;
   toggleBtn.appendChild(thumb);
 
   controls.appendChild(toggleBtn);
   row.appendChild(main);
   row.appendChild(controls);
+
+  patchItemRow(row, item, category);
   return row;
 }
 
-function renderList(container, items, category, emptyText) {
-  container.replaceChildren();
+/**
+ * 原位差量更新列表（绝不重建已有行，切换项目时所有开关原地平滑滑行过渡）
+ */
+function reconcileList(container, items, category, emptyText) {
   if (!items || items.length === 0) {
+    const onlyChild = container.children.length === 1 ? container.children[0] : null;
+    if (onlyChild && onlyChild.classList.contains("empty-hint") && onlyChild.textContent === (emptyText || "")) {
+      return;
+    }
+    container.replaceChildren();
     if (emptyText) {
       const empty = document.createElement("div");
       empty.className = "empty-hint";
@@ -264,11 +415,41 @@ function renderList(container, items, category, emptyText) {
     }
     return;
   }
-  const frag = document.createDocumentFragment();
-  for (const item of items) {
-    frag.appendChild(createItemRow(item, category));
+
+  for (const hint of [...container.querySelectorAll(":scope > .empty-hint")]) {
+    hint.remove();
   }
-  container.appendChild(frag);
+
+  const existingByKey = new Map();
+  for (const el of [...container.querySelectorAll(":scope > .item-row")]) {
+    const key = el.dataset.key;
+    if (key) existingByKey.set(key, el);
+    else el.remove();
+  }
+
+  const nextKeys = new Set(items.map((it) => getItemRowKey(it, category)));
+  for (const [key, el] of existingByKey.entries()) {
+    if (!nextKeys.has(key)) {
+      el.remove();
+      existingByKey.delete(key);
+    }
+  }
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const key = getItemRowKey(item, category);
+    let row = existingByKey.get(key);
+    if (row) {
+      patchItemRow(row, item, category);
+    } else {
+      row = createItemRow(item, category);
+      existingByKey.set(key, row);
+    }
+    const currentAt = container.children[i];
+    if (currentAt !== row) {
+      container.insertBefore(row, currentAt || null);
+    }
+  }
 }
 
 function populatePackSkillsChecklist() {
@@ -314,22 +495,22 @@ function renderState(state, { force = false } = {}) {
   }
   lastRenderedFingerprint = nextFp;
 
-  renderScopeOptions(state);
+  reconcileScopeOptions(state);
   updateSummaryText(state.summary);
 
-  renderList(pluginsListEl, state.plugins, "plugin", "暂无插件，点击右上角「+ 添加」导入或新建");
-  renderList(skillsListEl, state.skills, "skill", "暂无独立 Skill，点击右上角「+ 添加」导入或新建");
+  reconcileList(pluginsListEl, state.plugins, "plugin", "暂无插件，点击右上角「+ 添加」导入或新建");
+  reconcileList(skillsListEl, state.skills, "skill", "暂无独立 Skill，点击右上角「+ 添加」导入或新建");
 
   const hasMcps = Array.isArray(state.mcps) && state.mcps.length > 0;
   mcpsSectionEl.classList.toggle("hidden", !hasMcps);
-  if (hasMcps) renderList(mcpsListEl, state.mcps, "mcp", "");
+  if (hasMcps) reconcileList(mcpsListEl, state.mcps, "mcp", "");
 
   if (!packSkillsDrawerEl.classList.contains("hidden")) {
     populatePackSkillsChecklist();
   }
 }
 
-function findItemInState(category, id) {
+function findItemInState(category, id, rowKey = "") {
   if (!currentState) return null;
   const list =
     category === "plugin"
@@ -338,21 +519,98 @@ function findItemInState(category, id) {
         ? currentState.skills
         : currentState.mcps;
   if (!Array.isArray(list)) return null;
-  return list.find((it) => it.id === id) || null;
+  return (
+    list.find((it) => it.id === id) ||
+    (rowKey ? list.find((it) => getItemRowKey(it, category) === rowKey) : null) ||
+    null
+  );
+}
+
+function openDeleteConfirm(item, category) {
+  pendingDeleteTarget = { item, category };
+  const isPlugin = category === "plugin";
+  confirmTitleEl.textContent = isPlugin ? `删除插件「${item.name}」` : `删除独立 Skill「${item.name}」`;
+  if (isPlugin) {
+    confirmDescEl.textContent =
+      item.origin === "project" && item.originProjectName
+        ? `确定永久删除项目插件「${item.name}」（位于 ${item.originProjectName}）吗？此操作将移除本地文件且不可撤销。`
+        : `确定永久删除插件「${item.name}」吗？将移除本地插件文件并清理各项目中的启用副本，此操作不可撤销。`;
+  } else {
+    confirmDescEl.textContent = `确定永久删除独立 Skill「${item.name}」吗？将移除本地 Skill 目录且不可撤销。`;
+  }
+  confirmOkBtn.disabled = false;
+  confirmOkBtn.textContent = "确认删除";
+  confirmModalEl.classList.remove("hidden");
+  confirmCancelBtn.focus();
+}
+
+function closeDeleteConfirm() {
+  pendingDeleteTarget = null;
+  confirmModalEl.classList.add("hidden");
+}
+
+async function executeConfirmedDelete() {
+  if (!pendingDeleteTarget || !isAppConnected) return;
+  const { item, category } = pendingDeleteTarget;
+  confirmOkBtn.disabled = true;
+  confirmOkBtn.textContent = "删除中…";
+  try {
+    const res =
+      category === "plugin"
+        ? await app.callServerTool({
+            name: "delete_plugin",
+            arguments: {
+              pluginName: item.pluginName || item.name,
+              scope: selectedScope,
+            },
+          })
+        : await app.callServerTool({
+            name: "delete_skill",
+            arguments: {
+              id: item.id,
+              dirName: item.dirName || item.name,
+              scope: selectedScope,
+            },
+          });
+    const payload = res?.structuredContent;
+    closeDeleteConfirm();
+    if (payload?.state) {
+      renderState(payload.state, { force: true });
+    }
+    if (payload?.ok) {
+      showToast(payload.message || `已删除「${item.name}」`, true);
+    } else {
+      showToast(payload?.error || "删除失败", false);
+    }
+  } catch (err) {
+    closeDeleteConfirm();
+    showToast(`删除失败：${err?.message || "未知错误"}`, false);
+    await refreshList(selectedScope, false, false, false);
+  }
 }
 
 async function handleRowAction(btn) {
   const action = btn.dataset.action;
   const category = btn.dataset.category;
   const id = btn.dataset.id;
-  if (!action || !category || !id) return;
+  const rowKey = btn.dataset.key || "";
+  if (!action || !category || (!id && !rowKey)) return;
   if (!isAppConnected) {
     showToast("正在连接面板，请稍候半秒再试", true);
     return;
   }
 
-  const item = findItemInState(category, id);
+  const item = findItemInState(category, id, rowKey);
   if (!item) return;
+
+  if (action === "delete-item") {
+    if (item.deletable === false) {
+      showToast("内置插件不支持删除", false);
+      return;
+    }
+    openDeleteConfirm(item, category);
+    return;
+  }
 
   const row = btn.closest(".item-row");
   btn.disabled = true;
@@ -362,18 +620,8 @@ async function handleRowAction(btn) {
       if (Boolean(item.globalEnabled)) return;
       item.globalEnabled = true;
       if (row) {
-        row.classList.remove("is-disabled");
-        const sw = row.querySelector(".toggle-switch");
-        if (sw) {
-          sw.classList.add("is-locked");
-          sw.disabled = true;
-          sw.setAttribute("aria-checked", "true");
-          sw.setAttribute("aria-disabled", "true");
-          const thumb = sw.querySelector(".toggle-thumb");
-          if (thumb) thumb.innerHTML = LOCK_ICON_SVG;
-        }
+        patchItemRow(row, item, category);
       }
-      btn.remove();
 
       let result;
       if (category === "plugin") {
@@ -416,10 +664,8 @@ async function handleRowAction(btn) {
       const nextEnabled = !item.enabled;
       item.enabled = nextEnabled;
       if (selectedScope === "global") item.globalEnabled = nextEnabled;
-      btn.setAttribute("aria-checked", nextEnabled ? "true" : "false");
       if (row) {
-        const effOn = nextEnabled || (selectedScope !== "global" && Boolean(item.globalEnabled));
-        row.classList.toggle("is-disabled", !effOn);
+        patchItemRow(row, item, category);
       }
       if (currentState?.summary) {
         const delta = nextEnabled ? 1 : -1;
@@ -474,7 +720,9 @@ async function handleRowAction(btn) {
     showToast(`操作失败：${err?.message || "未知错误"}`, false);
     await refreshList(selectedScope, false, false, false);
   } finally {
-    btn.disabled = false;
+    if (!btn.classList.contains("is-locked")) {
+      btn.disabled = false;
+    }
   }
 }
 
@@ -502,6 +750,7 @@ async function refreshList(scope = selectedScope, refreshRoots = false, isMount 
         isMount,
         panelToken: capturedPanelToken,
         panelSig: capturedPanelSig,
+        ...consumeHostThemeSyncArgs(),
       },
     });
     if (result?.structuredContent?.state) {
@@ -516,44 +765,27 @@ async function refreshList(scope = selectedScope, refreshRoots = false, isMount 
 }
 
 /**
- * 毫秒级静默跟随当前项目（绝不阻塞 roots/list，零闪烁）：
- * 无论在新建对话里切换项目工作区，还是点击不同项目会话，立即丝滑切到对应项目列表。
+ * 单次往返静默跟随当前项目（不重建列表 DOM，所有开关原位平滑过渡）
  */
 async function syncActiveProjectSilently() {
-  if (isLoading || isSyncingSilent || !isAppConnected || document.hidden) return;
+  if (isLoading || isSyncingSilent || !isAppConnected || document.hidden || pendingDeleteTarget) return;
   isSyncingSilent = true;
   try {
-    const probe = await app.callServerTool({
+    const res = await app.callServerTool({
       name: "list_items",
       arguments: {
         scope: selectedScope,
         refreshRoots: false,
         isMount: false,
+        followActive: true,
+        lastActiveProjectId: lastActiveProjectId || "",
         panelToken: capturedPanelToken,
         panelSig: capturedPanelSig,
+        ...consumeHostThemeSyncArgs(),
       },
     });
-    const nextState = probe?.structuredContent?.state;
-    if (!nextState) return;
-
-    const nextActive = nextState.activeProjectId || "global";
-    if (lastActiveProjectId !== null && nextActive !== lastActiveProjectId) {
-      lastActiveProjectId = nextActive;
-      selectedScope = nextActive;
-      const switched = await app.callServerTool({
-        name: "list_items",
-        arguments: {
-          scope: nextActive,
-          refreshRoots: false,
-          isMount: false,
-          panelToken: capturedPanelToken,
-          panelSig: capturedPanelSig,
-        },
-      });
-      if (switched?.structuredContent?.state) {
-        renderState(switched.structuredContent.state);
-      }
-    } else {
+    const nextState = res?.structuredContent?.state;
+    if (nextState) {
       renderState(nextState);
     }
   } catch {
@@ -867,6 +1099,24 @@ disableAllBtn.addEventListener("click", async () => {
   }
 });
 
+confirmCancelBtn.addEventListener("click", () => {
+  closeDeleteConfirm();
+});
+
+confirmOkBtn.addEventListener("click", () => {
+  void executeConfirmedDelete();
+});
+
+confirmModalEl.addEventListener("click", (e) => {
+  if (e.target === confirmModalEl) closeDeleteConfirm();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && pendingDeleteTarget) {
+    closeDeleteConfirm();
+  }
+});
+
 setupAddPluginControls();
 setupAddSkillControls();
 setupPackSkillsControls();
@@ -897,7 +1147,7 @@ setInterval(() => {
   if (!document.hidden && isAppConnected) {
     void syncActiveProjectSilently();
   }
-}, 800);
+}, 500);
 
 app.ontoolinput = () => {
   // 保持静默，绝不覆盖首帧 SSR 画面

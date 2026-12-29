@@ -545,7 +545,7 @@ body {
   padding: 10px 12px;
   border-radius: 16px;
   background: var(--qt-surface-high);
-  transition: opacity 0.16s ease, filter 0.16s ease;
+  transition: opacity 0.24s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease;
 }
 
 .item-row.is-disabled {
@@ -567,11 +567,55 @@ body {
   flex-shrink: 0;
 }
 
+.delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 9999px;
+  background: transparent;
+  color: var(--qt-text-muted);
+  opacity: 0.42;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 0.18s ease, background-color 0.18s ease, color 0.18s ease, transform 0.14s ease;
+}
+
+.item-row:hover .delete-btn {
+  opacity: 0.76;
+}
+
+.delete-btn:hover:not(:disabled),
+.delete-btn:focus-visible:not(:disabled) {
+  opacity: 1;
+  background: var(--qt-danger-bg);
+  color: var(--qt-danger-text);
+  outline: none;
+}
+
+.delete-btn:active:not(:disabled) {
+  transform: scale(0.92);
+}
+
+.delete-btn:disabled {
+  opacity: 0.25;
+  cursor: default;
+}
+
+.delete-icon {
+  width: 13px;
+  height: 13px;
+  display: block;
+}
+
 .global-pill-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   height: 22px;
+  max-width: 56px;
   padding: 0 8px;
   border: none;
   border-radius: 9999px;
@@ -582,8 +626,27 @@ body {
   font-weight: 600;
   cursor: pointer;
   white-space: nowrap;
+  overflow: hidden;
   flex-shrink: 0;
-  transition: background-color 0.16s ease, color 0.16s ease, filter 0.15s ease, transform 0.14s ease;
+  opacity: 1;
+  transition:
+    max-width 0.24s cubic-bezier(0.2, 0, 0, 1),
+    padding 0.24s cubic-bezier(0.2, 0, 0, 1),
+    margin-left 0.24s cubic-bezier(0.2, 0, 0, 1),
+    opacity 0.2s ease,
+    background-color 0.18s ease,
+    color 0.18s ease,
+    filter 0.15s ease,
+    transform 0.14s ease;
+}
+
+.global-pill-btn.is-collapsed {
+  max-width: 0;
+  padding-left: 0;
+  padding-right: 0;
+  margin-left: -6px;
+  opacity: 0;
+  pointer-events: none;
 }
 
 .global-pill-btn:hover:not(:disabled) {
@@ -641,7 +704,7 @@ body {
   color: var(--qt-text-muted);
 }
 
-/* Material 3 拨动开关 */
+/* Material 3 拨动开关（跨项目切换原位平滑过渡） */
 .toggle-switch {
   position: relative;
   display: inline-flex;
@@ -654,7 +717,7 @@ body {
   background: var(--qt-track-off);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.2s cubic-bezier(0.2, 0, 0, 1);
+  transition: background-color 0.26s cubic-bezier(0.2, 0, 0, 1), opacity 0.24s ease;
 }
 
 .toggle-switch[aria-checked="true"] {
@@ -671,7 +734,7 @@ body {
   background: var(--qt-thumb-off);
   color: var(--qt-primary);
   transform: translateX(0);
-  transition: transform 0.22s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease;
+  transition: transform 0.28s cubic-bezier(0.2, 0, 0, 1), background-color 0.24s ease;
 }
 
 .toggle-switch[aria-checked="true"] .toggle-thumb {
@@ -694,6 +757,14 @@ body {
   width: 11px;
   height: 11px;
   display: block;
+  opacity: 0;
+  transform: scale(0.55);
+  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.2, 0, 0, 1);
+}
+
+.toggle-switch.is-locked .toggle-lock-icon {
+  opacity: 1;
+  transform: scale(1);
 }
 
 .toggle-switch:not(.is-locked):active .toggle-thumb {
@@ -709,6 +780,83 @@ body {
   font-size: 12px;
   color: var(--qt-text-muted);
   text-align: center;
+}
+
+/* Material 3 删除确认弹窗（纯色阶无投影无硬边框） */
+.confirm-backdrop {
+  position: fixed;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  background: rgba(0, 0, 0, 0.52);
+  z-index: 30;
+  opacity: 1;
+  transition: opacity 0.16s ease;
+}
+
+.confirm-backdrop.hidden {
+  display: none;
+}
+
+.confirm-card {
+  width: 100%;
+  max-width: 300px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 18px;
+  border-radius: 24px;
+  background: var(--qt-surface-high);
+}
+
+.confirm-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--qt-text);
+}
+
+.confirm-desc {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--qt-text-muted);
+  word-break: break-word;
+}
+
+.confirm-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 4px;
+}
+
+.btn-danger {
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 9999px;
+  background: var(--qt-danger-bg);
+  color: var(--qt-danger-text);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.14s ease;
+}
+
+.btn-danger:hover:not(:disabled) {
+  filter: brightness(1.08);
+}
+
+.btn-danger:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.btn-danger:disabled {
+  opacity: 0.55;
+  cursor: default;
 }
 
 /* 底部胶囊轻提示 */

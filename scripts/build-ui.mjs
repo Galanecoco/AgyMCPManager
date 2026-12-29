@@ -23,12 +23,12 @@ const jsCode = bundled.outputFiles[0].text;
 const safeJs = jsCode.replace(/<\/script>/gi, "<\\/script>");
 
 const html = `<!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN"<!--QT_SSR_HTML_ATTR-->>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>快捷开关</title>
-  <style>${css}</style>
+  <style>${css}/*QT_SSR_HOST_VARS*/</style>
 </head>
 <body>
   <main id="app-shell" class="app-shell">
@@ -170,6 +170,17 @@ const html = `<!doctype html>
       <div id="mcps-list" class="item-list"><!--QT_SSR_MCPS--></div>
     </section>
   </main>
+
+  <div id="confirm-modal" class="confirm-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-title">
+    <div class="confirm-card">
+      <div id="confirm-title" class="confirm-title">确认删除</div>
+      <div id="confirm-desc" class="confirm-desc"></div>
+      <div class="confirm-actions">
+        <button id="confirm-cancel-btn" class="btn-cancel" type="button">取消</button>
+        <button id="confirm-ok-btn" class="btn-danger" type="button">确认删除</button>
+      </div>
+    </div>
+  </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script>window.__QT_SSR_STATE__=/*QT_SSR_STATE*/null;</script>

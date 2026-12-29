@@ -118,12 +118,25 @@ async function checkRuntimeProtocolAndLosslessToggles() {
   const importSkillFile = path.join(tmpDir, "imported-note.md");
   const multiSkillPackDir = path.join(tmpDir, "multi-skill-pack");
 
-  // 准备隔离的测试插件库（避免污染真实用户目录）
-  const seedPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "seed-plugin");
+  // 准备隔离的测试插件库（含 alpha-plugin 未启用 + zeta-plugin 启用，验证严格 A-Z 排序不随开关跳动）
+  const alphaPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "alpha-plugin");
+  fs.mkdirSync(path.join(alphaPluginDir, "skills", "alpha-s1"), { recursive: true });
+  fs.writeFileSync(
+    path.join(alphaPluginDir, "plugin.json"),
+    JSON.stringify({ name: "alpha-plugin", description: "alpha", disabled: true }, null, 2),
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(alphaPluginDir, "skills", "alpha-s1", "SKILL.md"),
+    "---\nname: alpha-s1\ndescription: alpha\n---\n# Alpha\n",
+    "utf8"
+  );
+
+  const seedPluginDir = path.join(fakeHome, ".gemini", "config", "plugins", "zeta-plugin");
   fs.mkdirSync(path.join(seedPluginDir, "skills", "seed-s1"), { recursive: true });
   fs.writeFileSync(
     path.join(seedPluginDir, "plugin.json"),
-    JSON.stringify({ name: "seed-plugin", description: "seed", disabled: true }, null, 2),
+    JSON.stringify({ name: "zeta-plugin", description: "zeta", disabled: true }, null, 2),
     "utf8"
   );
   fs.writeFileSync(
@@ -196,7 +209,7 @@ async function checkRuntimeProtocolAndLosslessToggles() {
 
     // 校验所有工具均为 app-only（零 token 占用）
     const { tools } = await client.request("tools/list");
-    assert.ok(tools.length >= 12);
+    assert.ok(tools.length >= 14, "应包含全部 14 个工具（含 delete_plugin 与 delete_skill）");
     for (const t of tools) {
       assert.deepEqual(
         t._meta?.ui?.visibility,
@@ -220,8 +233,9 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const readRes = await client.request("resources/read", { uri: "ui://quick-toggle/app.html" });
     const ssrHtml = readRes.contents[0].text;
     assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
-    assert.ok(ssrHtml.includes("已启用") && ssrHtml.includes("seed-plugin") && ssrHtml.includes("demo-skill"));
+    assert.ok(ssrHtml.includes("已启用") && ssrHtml.includes("alpha-plugin") && ssrHtml.includes("zeta-plugin") && ssrHtml.includes("demo-skill"));
     assert.ok(ssrHtml.includes("global-pill-btn"), "项目视图首帧 SSR 应直接渲染一键全局开启胶囊按钮");
+    assert.ok(ssrHtml.includes("data-key=") && ssrHtml.includes("delete-btn") && ssrHtml.includes("confirm-modal"), "SSR 应包含稳定 rowKey、删除按钮与确认弹窗");
     assert.ok(!ssrHtml.includes("<!--QT_SSR_"), "SSR 渲染后不应残留未替换占位符");
     console.log("[PASS] UI 资源 MIME 与首帧 SSR 预渲染校验通过");
 
@@ -251,35 +265,49 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.ok(demoSkill && demoSkill.enabled === true && demoSkill.sourceLabel === "当前项目");
     assert.ok(demoMcp && demoMcp.enabled === true && demoMcp.sourceLabel === "当前项目");
 
-    // 校验项目级插件写入 .agents/plugins/ws-<name>/ 与关闭移除
-    if (state1.plugins.length > 0) {
-      const targetPlugin = state1.plugins[0];
-      const enProjPlugin = await client.request("tools/call", {
-        name: "toggle_project_plugin",
-        arguments: { projectId: currentProj.id, pluginName: targetPlugin.pluginName, enabled: true },
-      });
-      assert.equal(enProjPlugin.structuredContent.ok, true);
-      const wsPluginManifest = path.join(
-        projDir,
-        ".agents",
-        "plugins",
-        `ws-${targetPlugin.pluginName}`,
-        "plugin.json"
-      );
-      assert.ok(fs.existsSync(wsPluginManifest), "项目开启插件后应写入 .agents/plugins/ws-<name>/");
-      const enabledEntry = enProjPlugin.structuredContent.state.plugins.find(
-        (p) => p.pluginName === targetPlugin.pluginName
-      );
-      assert.equal(enabledEntry.enabled, true);
+    // 校验宿主主题缓存同步到 SSR HTML（零背景色跳变）
+    await client.request("tools/call", {
+      name: "list_items",
+      arguments: {
+        scope: currentProj.id,
+        hostTheme: "dark",
+        hostVars: { "--color-background-primary": "#121512" },
+      },
+    });
+    const themedSsr = (await client.request("resources/read", { uri: "ui://quick-toggle/app.html" })).contents[0].text;
+    assert.ok(
+      themedSsr.includes('data-theme="dark"') && themedSsr.includes("--color-background-primary:#121512"),
+      "服务端应将宿主主题变量直出到首帧 SSR HTML，避免挂载变色闪烁"
+    );
 
-      const disProjPlugin = await client.request("tools/call", {
-        name: "toggle_project_plugin",
-        arguments: { projectId: currentProj.id, pluginName: targetPlugin.pluginName, enabled: false },
-      });
-      assert.equal(disProjPlugin.structuredContent.ok, true);
-      assert.ok(!fs.existsSync(wsPluginManifest), "项目关闭插件后应移除项目内副本");
-      console.log("[PASS] 项目级 .agents/plugins/ 独立写入与关闭校验通过");
-    }
+    // 校验严格 A-Z 固定排序：即便开启排名靠后的 zeta-plugin，alpha-plugin 仍稳居其上方，且跨范围 rowKey 一致
+    const globalState = (
+      await client.request("tools/call", { name: "list_items", arguments: { scope: "global" } })
+    ).structuredContent.state;
+    const globalAlpha = globalState.plugins.find((p) => p.pluginName === "alpha-plugin");
+    const projAlpha = state1.plugins.find((p) => p.pluginName === "alpha-plugin");
+    assert.equal(globalAlpha.rowKey, projAlpha.rowKey, "同一插件在全局与项目视图下的 rowKey 必须一致以支持原位平滑过渡");
+
+    const enZeta = await client.request("tools/call", {
+      name: "toggle_project_plugin",
+      arguments: { projectId: currentProj.id, pluginName: "zeta-plugin", enabled: true },
+    });
+    assert.equal(enZeta.structuredContent.ok, true);
+    const namesAfterEnableZeta = enZeta.structuredContent.state.plugins.map((p) => p.pluginName);
+    assert.ok(
+      namesAfterEnableZeta.indexOf("alpha-plugin") < namesAfterEnableZeta.indexOf("zeta-plugin"),
+      "开启 zeta-plugin 后顺序不得跳动，alpha-plugin 仍应按 A-Z 排在 zeta-plugin 之前"
+    );
+    const wsPluginManifest = path.join(projDir, ".agents", "plugins", "ws-zeta-plugin", "plugin.json");
+    assert.ok(fs.existsSync(wsPluginManifest), "项目开启插件后应写入 .agents/plugins/ws-<name>/");
+
+    const disZeta = await client.request("tools/call", {
+      name: "toggle_project_plugin",
+      arguments: { projectId: currentProj.id, pluginName: "zeta-plugin", enabled: false },
+    });
+    assert.equal(disZeta.structuredContent.ok, true);
+    assert.ok(!fs.existsSync(wsPluginManifest), "项目关闭插件后应移除项目内副本");
+    console.log("[PASS] 固定 A-Z 排序、跨范围稳定 rowKey、宿主主题 SSR 缓存及项目插件写入校验通过");
 
     // 校验独立 Skill 无损关闭与重新开启
     const disSkill = await client.request("tools/call", {
@@ -419,6 +447,48 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     assert.equal(afterEnable.mcpServers["demo-mcp"].disabled, undefined);
     assert.equal(afterEnable.mcpServers["demo-mcp"].env.API_KEY, "sk-secret-preserve-me");
     console.log("[PASS] 独立 MCP 无损开关与密钥保留校验通过");
+
+    // 校验删除插件（含同步清理项目副本）与拒绝删除自身
+    const delSelfRes = await client.request("tools/call", {
+      name: "delete_plugin",
+      arguments: { pluginName: "quick-toggle", scope: currentProj.id },
+    });
+    assert.equal(delSelfRes.structuredContent.ok, false, "不得允许删除 quick-toggle 自身");
+
+    const delPluginRes = await client.request("tools/call", {
+      name: "delete_plugin",
+      arguments: { pluginName: "nested-pack", scope: currentProj.id },
+    });
+    assert.equal(delPluginRes.structuredContent.ok, true);
+    assert.ok(
+      !fs.existsSync(path.join(fakeHome, ".gemini", "config", "plugins", "nested-pack")),
+      "删除插件后全局目录应已移除"
+    );
+    assert.ok(
+      !fs.existsSync(path.join(projDir, ".agents", "plugins", "ws-nested-pack")),
+      "删除插件后项目内 ws- 副本应同步清理"
+    );
+    assert.ok(
+      !delPluginRes.structuredContent.state.plugins.some((p) => p.pluginName === "nested-pack"),
+      "删除后插件列表不应再包含 nested-pack"
+    );
+
+    // 校验删除独立 Skill
+    const delSkillRes = await client.request("tools/call", {
+      name: "delete_skill",
+      arguments: { dirName: "demo-skill", scope: currentProj.id },
+    });
+    assert.equal(delSkillRes.structuredContent.ok, true);
+    assert.ok(!fs.existsSync(skillDir), "删除独立 Skill 后项目目录应已移除");
+    assert.ok(
+      !fs.existsSync(path.join(fakeHome, ".gemini", "config", "skills-disabled", "demo-skill")),
+      "删除独立 Skill 后全局禁用目录中的同名副本也应清理"
+    );
+    assert.ok(
+      !delSkillRes.structuredContent.state.skills.some((s) => s.dirName === "demo-skill"),
+      "删除后独立 Skill 列表不应再包含 demo-skill"
+    );
+    console.log("[PASS] 安全删除插件与独立 Skill（含自身保护与项目副本清理）校验通过");
   } finally {
     await client.close();
     fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
