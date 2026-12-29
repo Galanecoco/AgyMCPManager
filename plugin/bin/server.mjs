@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 /**
- * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.8.0
+ * Antigravity 快捷开关（quick-toggle）零依赖 MCP Server v1.9.0
  * - 全部工具均设置 _meta.ui.visibility = ["app"]，零 token 占用
- * - 固定 A-Z 首字母排序，绝不因开关状态上下跳动
- * - 服务端缓存宿主主题变量 + 首帧 SSR 直出，消除切换闪烁
- * - 支持安全删除用户插件与独立 Skill（内置插件与自身受保护）
+ * - 固定 A-Z 首字母排序，支持实时搜索与安全删除
+ * - 一切以用户鼠标点击为最高优先级：点击项目即切该项目，点击对话即跟随该对话所属（项目或全局）
+ * - 服务端缓存宿主主题与上次开关状态，跨 iframe 切换也执行两阶段「先滑动、到底再变色」平滑过渡
  */
 
 import fs from "node:fs";
@@ -59,6 +59,11 @@ let cachedSummariesDb = null;
 let cachedSummariesDbPath = "";
 let cachedHostTheme = "";
 let cachedHostVars = {};
+let lastPresentedState = {
+  scope: "",
+  atMs: 0,
+  switches: new Map(), // rowKey -> { checked: boolean, locked: boolean }
+};
 
 // app_storage.json 与 annotations 增量状态追踪（用于毫秒级捕捉新建对话切换项目工作区）
 let appStorageCache = {
@@ -537,7 +542,7 @@ function readAppStorageSnapshot() {
 
 function readLatestAnnotationViews() {
   const annDir = path.join(os.homedir(), ".gemini", "antigravity", "annotations");
-  const result = new Map(); // cid -> { viewMs, archived }
+  const result = new Map(); // cid -> { mtimeMs, viewMs, hasExplicitViewTime, archived }
   if (!existsDir(annDir)) return result;
 
   let entries = [];
@@ -555,21 +560,25 @@ function readLatestAnnotationViews() {
       const st = fs.statSync(fullPath);
       const cached = annotationTimeCache.get(ent.name);
       if (cached && cached.mtimeMs === st.mtimeMs) {
-        if (!cached.archived) result.set(cid, cached);
+        result.set(cid, cached);
         continue;
       }
       const text = fs.readFileSync(fullPath, "utf8");
       const archived = /\barchived\s*:\s*true\b/.test(text);
-      let viewMs = st.mtimeMs;
+      let viewMs = 0;
+      let hasExplicitViewTime = false;
       const viewMatch = text.match(/last_user_view_time\s*:\s*\{\s*seconds\s*:\s*(\d+)(?:\s+nanos\s*:\s*(\d+))?/);
       if (viewMatch) {
         const sec = Number(viewMatch[1] || 0);
         const nanos = Number(viewMatch[2] || 0);
-        if (sec > 0) viewMs = sec * 1000 + Math.floor(nanos / 1e6);
+        if (sec > 0) {
+          viewMs = sec * 1000 + Math.floor(nanos / 1e6);
+          hasExplicitViewTime = true;
+        }
       }
-      const record = { mtimeMs: st.mtimeMs, viewMs, archived };
+      const record = { mtimeMs: st.mtimeMs, viewMs, hasExplicitViewTime, archived };
       annotationTimeCache.set(ent.name, record);
-      if (!archived) result.set(cid, record);
+      result.set(cid, record);
     } catch {
       // 忽略
     }
@@ -743,18 +752,20 @@ function resolveRowToProjectTarget(row) {
 }
 
 /**
- * 综合 MCP _meta / app_storage.json（新建对话项目选择器 + draftCascadeIds + conversationPanes 面板指纹）
- * + annotations/*.pbtxt（用户刚点开的已有对话）+ conversation_summaries.db，
- * 毫秒级精确判定当前视图属于哪个项目（或全局普通对话）。
+ * 严格以「用户鼠标最近一次点击」为最高优先级：
+ * - 点击某个项目（无论该项目下有没有未归档对话）-> 立即显示该项目
+ * - 点击某个对话框 -> 属于项目就显示该项目，独立对话就显示全局
+ * - 绝不被后台 AI 正在生成的其他对话的 last_modified_time 抢占焦点
  */
 function detectActiveProjectTarget({ panelToken = "", panelSig = "", isMount = false } = {}) {
   const appSnap = readAppStorageSnapshot();
   const annViews = readLatestAnnotationViews();
 
-  // 找出最近点开浏览的前 5 个非归档会话 ID，一并从 SQLite 补齐元数据
+  // 取最近被鼠标点击查看过的前 10 个会话（含归档会话，只要刚被点击查看就会刷新 last_user_view_time）
   const topViewedEntries = [...annViews.entries()]
+    .filter(([, info]) => info.hasExplicitViewTime && info.viewMs > 0)
     .sort((a, b) => b[1].viewMs - a[1].viewMs)
-    .slice(0, 8);
+    .slice(0, 10);
   const extraLookupIds = topViewedEntries.map(([cid]) => cid);
   if (appSnap) {
     for (const cid of appSnap.paneOrder) {
@@ -764,51 +775,45 @@ function detectActiveProjectTarget({ panelToken = "", panelSig = "", isMount = f
 
   const { byId } = queryConversationSummariesInfo(extraLookupIds);
 
-  // 计算最近活跃的「已有对话」（综合浏览时间、最后修改时间与 presence 锁时间）
-  const presenceDir = path.join(os.homedir(), ".gemini", "antigravity", "presence");
-  const presenceMsMap = new Map();
-  if (existsDir(presenceDir)) {
-    try {
-      for (const ent of fs.readdirSync(presenceDir, { withFileTypes: true })) {
-        if (!ent.isFile() || !ent.name.endsWith(".lock")) continue;
-        const cid = ent.name.slice(0, -".lock".length);
-        const st = fs.statSync(path.join(presenceDir, ent.name));
-        presenceMsMap.set(cid, st.mtimeMs);
-      }
-    } catch {
-      // 忽略
-    }
-  }
+  // 严格分离「用户鼠标点击查看的对话（last_user_view_time）」与「后台修改兜底（last_modified_time）」
+  let bestClickConvoRow = null;
+  let bestClickConvoMs = 0;
+  let bestFallbackModRow = null;
+  let bestFallbackModMs = 0;
 
-  let bestConvoRow = null;
-  let bestConvoMs = 0;
   for (const [cid, row] of byId.entries()) {
     if (row.parent_conversation_id || Number(row.killed || 0) !== 0) continue;
     const ann = annViews.get(cid);
-    const modMs = Date.parse(String(row.last_modified_time || "")) || 0;
-    const viewMs = ann ? ann.viewMs : 0;
-    const presMs = presenceMsMap.get(cid) || 0;
-    const activeMs = Math.max(modMs, viewMs, presMs);
-    if (activeMs > bestConvoMs) {
-      bestConvoMs = activeMs;
-      bestConvoRow = row;
+    if (ann && ann.hasExplicitViewTime && ann.viewMs > bestClickConvoMs) {
+      bestClickConvoMs = ann.viewMs;
+      bestClickConvoRow = row;
+    }
+    if (!ann?.archived) {
+      const modMs = Date.parse(String(row.last_modified_time || "")) || 0;
+      if (modMs > bestFallbackModMs) {
+        bestFallbackModMs = modMs;
+        bestFallbackModRow = row;
+      }
     }
   }
 
+  const rawProjToTarget = (rawP) => {
+    if (!rawP || rawP === "outside-of-project") {
+      return { isGlobal: true, rawProjectId: "", workspacePath: "" };
+    }
+    return { isGlobal: false, rawProjectId: rawP, workspacePath: "" };
+  };
+
   const cidToTarget = (cid) => {
     if (appSnap && appSnap.draftReverse.has(cid)) {
-      const rawProj = appSnap.draftReverse.get(cid);
-      if (!rawProj || rawProj === "outside-of-project") {
-        return { isGlobal: true, rawProjectId: "", workspacePath: "" };
-      }
-      return { isGlobal: false, rawProjectId: rawProj, workspacePath: "" };
+      return rawProjToTarget(appSnap.draftReverse.get(cid));
     }
     const row = byId.get(cid);
     if (row) return resolveRowToProjectTarget(row);
     return null;
   };
 
-  // 1) 若侧边栏刚挂载/切换并携带了面板缓存指纹，先在 conversationPanes 中做精确匹配
+  // 1) 若当前右侧面板携带了唯一 panelToken / panelSig，直接精确锁定用户当前点中的会话或项目草稿
   if (appSnap && (panelToken || panelSig)) {
     let matchingCids = [];
     if (panelToken) {
@@ -824,17 +829,14 @@ function detectActiveProjectTarget({ panelToken = "", panelSig = "", isMount = f
 
     if (matchingCids.length === 1) {
       const exactCid = matchingCids[0];
-      // 若恰好在草稿面板内刚通过新建对话下拉框切换了项目工作区，优先响应最新切换
+      // 若是在新建对话草稿面板中刚刚通过下拉框切换了目标项目，优先响应本次点击切换
       if (
         appSnap.draftReverse.has(exactCid) &&
         appSnap.lastTransitionMs > 0 &&
         appSnap.lastTransitionMs >= appSnap.mtimeMs - 50 &&
         appSnap.lastTransitionProjRawId
       ) {
-        const rawP = appSnap.lastTransitionProjRawId;
-        return rawP === "outside-of-project"
-          ? { isGlobal: true, rawProjectId: "", workspacePath: "" }
-          : { isGlobal: false, rawProjectId: rawP, workspacePath: "" };
+        return rawProjToTarget(appSnap.lastTransitionProjRawId);
       }
       const target = cidToTarget(exactCid);
       if (target) return target;
@@ -848,7 +850,6 @@ function detectActiveProjectTarget({ panelToken = "", panelSig = "", isMount = f
       });
       const candidates = nonArchived.length > 0 ? nonArchived : matchingCids;
 
-      // 若全部候选面板都指向同一个项目（或同为全局），直接精准返回
       const candidateTargets = candidates.map((cid) => ({ cid, target: cidToTarget(cid) })).filter((x) => x.target);
       if (candidateTargets.length > 0) {
         const uniqKeys = new Set(
@@ -859,102 +860,50 @@ function detectActiveProjectTarget({ panelToken = "", panelSig = "", isMount = f
         }
       }
 
-      // 计算候选集内部已有会话的最高活跃时间（绝不被候选集之外的其他会话干扰）
-      let bestCandConvo = null;
-      let bestCandConvoMs = 0;
+      // 在多个历史无 token 候选中，严格比较「项目点击时间」与「对话点击查看时间（last_user_view_time）」
+      let bestCandClickCid = null;
+      let bestCandClickMs = 0;
       for (const cid of candidates) {
         if (appSnap.draftReverse.has(cid)) continue;
-        const row = byId.get(cid);
-        const modMs = row ? Date.parse(String(row.last_modified_time || "")) || 0 : 0;
-        const viewMs = annViews.get(cid)?.viewMs || 0;
-        const presMs = presenceMsMap.get(cid) || 0;
-        const actMs = Math.max(modMs, viewMs, presMs);
-        if (actMs > bestCandConvoMs) {
-          bestCandConvoMs = actMs;
-          bestCandConvo = cid;
+        const ann = annViews.get(cid);
+        if (ann && ann.hasExplicitViewTime && ann.viewMs > bestCandClickMs) {
+          bestCandClickMs = ann.viewMs;
+          bestCandClickCid = cid;
         }
       }
 
-      if (isMount || !candidates.includes(bestConvoRow ? String(bestConvoRow.conversation_id) : "")) {
-        // (a) 若候选集中某个已有会话在最近 3 秒刚被点击浏览，直接命中它
-        if (bestCandConvo && Date.now() - (annViews.get(bestCandConvo)?.viewMs || 0) < 3000) {
-          const t = cidToTarget(bestCandConvo);
-          if (t) return t;
-        }
-
-        // (b) 若 app_storage 刚记录了明确的项目切换动作
-        if (appSnap.lastTransitionProjRawId && appSnap.lastTransitionMs >= bestCandConvoMs) {
-          const transDraft = appSnap.draftMap.get(appSnap.lastTransitionProjRawId);
-          if (!transDraft || candidates.includes(transDraft)) {
-            const rawP = appSnap.lastTransitionProjRawId;
-            return rawP === "outside-of-project"
-              ? { isGlobal: true, rawProjectId: "", workspacePath: "" }
-              : { isGlobal: false, rawProjectId: rawP, workspacePath: "" };
-          }
-        }
-
-        // (c) 若 new-convo-last-selected-project 对应的草稿就在候选集中且 app_storage 比候选已有会话更新
-        if (appSnap.mtimeMs >= bestCandConvoMs && appSnap.newConvoLastProject) {
-          const draftForNewConvo = appSnap.draftMap.get(appSnap.newConvoLastProject);
-          if (draftForNewConvo && candidates.includes(draftForNewConvo)) {
-            return appSnap.newConvoLastProject === "outside-of-project"
-              ? { isGlobal: true, rawProjectId: "", workspacePath: "" }
-              : { isGlobal: false, rawProjectId: appSnap.newConvoLastProject, workspacePath: "" };
-          }
-        }
-
-        // (d) 若 app_storage 比候选集内已有会话更新，取候选集中最后追加的草稿面板
-        if (appSnap.mtimeMs >= bestCandConvoMs) {
-          for (let i = appSnap.paneOrder.length - 1; i >= 0; i--) {
-            const cid = appSnap.paneOrder[i];
-            if (candidates.includes(cid) && appSnap.draftReverse.has(cid)) {
-              const t = cidToTarget(cid);
-              if (t) return t;
-            }
-          }
-        }
-
-        // (e) 否则返回候选集中最近活跃的已有会话或最后一个候选面板
-        if (bestCandConvo) {
-          const t = cidToTarget(bestCandConvo);
-          if (t) return t;
-        }
-        if (candidateTargets.length > 0) {
-          return candidateTargets[candidateTargets.length - 1].target;
+      if (appSnap.lastTransitionProjRawId && appSnap.lastTransitionMs > bestCandClickMs) {
+        return rawProjToTarget(appSnap.lastTransitionProjRawId);
+      }
+      if (bestCandClickCid && bestCandClickMs >= bestClickConvoMs - 2000) {
+        const t = cidToTarget(bestCandClickCid);
+        if (t) return t;
+      }
+      if (isMount && appSnap.newConvoLastProject) {
+        const draftForNewConvo = appSnap.draftMap.get(appSnap.newConvoLastProject);
+        if (draftForNewConvo && candidates.includes(draftForNewConvo) && appSnap.mtimeMs > bestClickConvoMs) {
+          return rawProjToTarget(appSnap.newConvoLastProject);
         }
       }
     }
   }
 
-  // 2) 比较 app_storage.json（新建对话选择项目工作区 / 切换项目草稿）与已有会话的最新活跃时间
-  if (appSnap) {
-    if (appSnap.lastTransitionProjRawId && appSnap.lastTransitionMs > bestConvoMs) {
-      const rawP = appSnap.lastTransitionProjRawId;
-      return rawP === "outside-of-project"
-        ? { isGlobal: true, rawProjectId: "", workspacePath: "" }
-        : { isGlobal: false, rawProjectId: rawP, workspacePath: "" };
-    }
-
-    if (appSnap.mtimeMs > bestConvoMs + 400) {
-      if (appSnap.newConvoLastProject) {
-        return appSnap.newConvoLastProject === "outside-of-project"
-          ? { isGlobal: true, rawProjectId: "", workspacePath: "" }
-          : { isGlobal: false, rawProjectId: appSnap.newConvoLastProject, workspacePath: "" };
-      }
-      // 回退看最新挂载的草稿面板
-      if (appSnap.paneOrder.length > 0) {
-        const lastCid = appSnap.paneOrder[appSnap.paneOrder.length - 1];
-        if (appSnap.draftReverse.has(lastCid)) {
-          const t = cidToTarget(lastCid);
-          if (t) return t;
-        }
-      }
-    }
+  // 2) 全局统一鼠标点击仲裁（用于 SSR 首帧、左侧固定面板以及无 token 旧面板）：
+  //    明确比较「最近一次点击项目（lastTransitionMs）」与「最近一次点击对话（last_user_view_time）」
+  if (appSnap && appSnap.lastTransitionProjRawId && appSnap.lastTransitionMs > bestClickConvoMs) {
+    return rawProjToTarget(appSnap.lastTransitionProjRawId);
   }
 
-  // 3) 回退到最近活跃/刚点击浏览的已有会话
-  if (bestConvoRow) {
-    return resolveRowToProjectTarget(bestConvoRow);
+  if (bestClickConvoRow) {
+    return resolveRowToProjectTarget(bestClickConvoRow);
+  }
+
+  // 3) 首次冷启动且尚无任何点击记录时的兜底
+  if (appSnap && appSnap.newConvoLastProject) {
+    return rawProjToTarget(appSnap.newConvoLastProject);
+  }
+  if (bestFallbackModRow) {
+    return resolveRowToProjectTarget(bestFallbackModRow);
   }
 
   return null;
@@ -2938,19 +2887,51 @@ const SSR_LOCK_ICON_SVG =
 const SSR_DELETE_ICON_SVG =
   '<svg class="delete-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>';
 
-function renderSsrItemRows(items, category, selectedScope, emptyText) {
+function extractStateSwitchMap(state) {
+  const map = new Map();
+  if (!state) return map;
+  const isGlobal = (state.selectedScope || "global") === "global";
+  const record = (list, category) => {
+    for (const item of list || []) {
+      const key = item.rowKey || `${category}:${String(item.name || "").toLowerCase()}`;
+      const locked = !isGlobal && (category === "plugin" || category === "skill") && Boolean(item.globalEnabled);
+      const checked = locked || Boolean(item.enabled);
+      map.set(key, { checked, locked });
+    }
+  };
+  record(state.plugins, "plugin");
+  record(state.skills, "skill");
+  record(state.mcps, "mcp");
+  return map;
+}
+
+function rememberPresentedState(state) {
+  if (!state) return;
+  lastPresentedState = {
+    scope: String(state.selectedScope || "global"),
+    atMs: Date.now(),
+    switches: extractStateSwitchMap(state),
+  };
+}
+
+function renderSsrItemRows(items, category, selectedScope, emptyText, prevSwitchMap = null) {
   if (!Array.isArray(items) || items.length === 0) {
     return emptyText ? `<div class="empty-hint">${escapeHtml(emptyText)}</div>` : "";
   }
   const isGlobalScope = selectedScope === "global";
   return items
     .map((item) => {
-      const isGlobalLocked =
+      const rowKey = item.rowKey || `${category}:${String(item.name || "").toLowerCase()}`;
+      const targetLocked =
         !isGlobalScope && (category === "plugin" || category === "skill") && Boolean(item.globalEnabled);
-      const isChecked = isGlobalLocked || Boolean(item.enabled);
+      const targetChecked = targetLocked || Boolean(item.enabled);
+      const prev = prevSwitchMap ? prevSwitchMap.get(rowKey) : null;
+      const isGlobalLocked = prev ? Boolean(prev.locked) : targetLocked;
+      const isChecked = prev ? Boolean(prev.checked) : targetChecked;
+
       const rowCls = isChecked ? "item-row" : "item-row is-disabled";
       const safeId = escapeHtml(item.id || "");
-      const safeKey = escapeHtml(item.rowKey || `${category}:${String(item.name || "").toLowerCase()}`);
+      const safeKey = escapeHtml(rowKey);
       const safeName = escapeHtml(item.name || "");
       const safeSource = escapeHtml(item.source || "plugin");
       const safeLabel = escapeHtml(item.sourceLabel || "");
@@ -2960,25 +2941,18 @@ function renderSsrItemRows(items, category, selectedScope, emptyText) {
             `删除 ${item.name}`
           )}" title="${escapeHtml(`删除 ${item.name}`)}">${SSR_DELETE_ICON_SVG}</button>`
         : "";
-      const showGlobalBtn = !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked;
-      const globalBtnHtml =
-        category === "plugin" || category === "skill"
-          ? `<button type="button" class="global-pill-btn${showGlobalBtn ? "" : " is-collapsed"}" data-action="toggle-global" data-id="${safeId}" data-key="${safeKey}" data-category="${category}"${
-              showGlobalBtn ? "" : ' tabindex="-1" aria-hidden="true"'
-            } title="${escapeHtml(`一键全局开启 ${item.name}（所有对话与项目生效）`)}">全局</button>`
-          : "";
-      const switchTitle = isGlobalLocked
+      const switchTitle = targetLocked
         ? "已在全局开启并锁定（如需关闭请将范围切换至「全局」）"
         : isGlobalScope
-          ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
-          : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
+          ? `${targetChecked ? "关闭" : "开启"} ${item.name}`
+          : `${targetChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
       const switchCls = isGlobalLocked ? "toggle-switch is-locked" : "toggle-switch";
       const lockedAttrs = isGlobalLocked ? ' disabled aria-disabled="true"' : "";
-      const ariaLabel = isGlobalLocked
+      const ariaLabel = targetLocked
         ? `${item.name} 已全局开启并锁定`
-        : `${isChecked ? "关闭" : "开启"} ${item.name}`;
+        : `${targetChecked ? "关闭" : "开启"} ${item.name}`;
 
-      return `<div class="${rowCls}" data-id="${safeId}" data-key="${safeKey}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${deleteBtnHtml}${globalBtnHtml}<button type="button" class="${switchCls}" data-action="toggle-scope" data-id="${safeId}" data-key="${safeKey}" data-category="${category}" role="switch" aria-checked="${isChecked ? "true" : "false"}"${lockedAttrs} aria-label="${escapeHtml(
+      return `<div class="${rowCls}" data-id="${safeId}" data-key="${safeKey}" data-category="${category}"><div class="item-main"><span class="item-name" title="${safeName}">${safeName}</span><span class="source-tag source-${safeSource}">${safeLabel}</span></div><div class="item-controls">${deleteBtnHtml}<button type="button" class="${switchCls}" data-action="toggle-scope" data-id="${safeId}" data-key="${safeKey}" data-category="${category}" role="switch" aria-checked="${isChecked ? "true" : "false"}"${lockedAttrs} aria-label="${escapeHtml(
         ariaLabel
       )}" title="${escapeHtml(switchTitle)}"><span class="toggle-thumb">${SSR_LOCK_ICON_SVG}</span></button></div></div>`;
     })
@@ -2991,7 +2965,7 @@ function renderSsrHostVarsCss() {
   return `:root{${entries.map(([k, v]) => `${k}:${v}`).join(";")}}`;
 }
 
-function renderSsrAppHtml(templateHtml, state) {
+function renderSsrAppHtml(templateHtml, state, prevSwitchMap = null) {
   if (!state) return templateHtml;
   const s = state.summary || {};
   const scope = state.selectedScope || "global";
@@ -3000,6 +2974,7 @@ function renderSsrAppHtml(templateHtml, state) {
     typeof s.canDisableAllPlugins === "boolean" ? s.canDisableAllPlugins : (s.enabledPlugins ?? 0) > 0;
   const safeJson = JSON.stringify(state).replace(/</g, "\\u003c").replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
   const htmlThemeAttr = cachedHostTheme ? ` data-theme="${escapeHtml(cachedHostTheme)}"` : "";
+  const animateFlag = prevSwitchMap ? "true" : "false";
 
   return templateHtml
     .replace("<!--QT_SSR_HTML_ATTR-->", () => htmlThemeAttr)
@@ -3009,16 +2984,17 @@ function renderSsrAppHtml(templateHtml, state) {
     .replace("<!--QT_SSR_PLUGINS_COUNT-->", () => `${Math.max(0, s.enabledPlugins ?? 0)}/${Math.max(0, s.totalPlugins ?? 0)}`)
     .replace("<!--QT_SSR_DISABLE_ALL_ATTR-->", () => (canDisableAll ? "" : " disabled"))
     .replace("<!--QT_SSR_PLUGINS-->", () =>
-      renderSsrItemRows(state.plugins, "plugin", scope, "暂无插件，点击右上角「+ 添加」导入或新建")
+      renderSsrItemRows(state.plugins, "plugin", scope, "暂无插件，点击右上角「+ 添加」导入或新建", prevSwitchMap)
     )
     .replace("<!--QT_SSR_SKILLS_COUNT-->", () => `${Math.max(0, s.enabledSkills ?? 0)}/${Math.max(0, s.totalSkills ?? 0)}`)
     .replace("<!--QT_SSR_PACK_BTN_CLASS-->", () => ((s.totalSkills ?? 0) === 0 ? " hidden" : ""))
     .replace("<!--QT_SSR_SKILLS-->", () =>
-      renderSsrItemRows(state.skills, "skill", scope, "暂无独立 Skill，点击右上角「+ 添加」导入或新建")
+      renderSsrItemRows(state.skills, "skill", scope, "暂无独立 Skill，点击右上角「+ 添加」导入或新建", prevSwitchMap)
     )
     .replace("<!--QT_SSR_MCPS_CLASS-->", () => (hasMcps ? "" : " hidden"))
     .replace("<!--QT_SSR_MCPS_COUNT-->", () => `${Math.max(0, s.enabledMcps ?? 0)}/${Math.max(0, s.totalMcps ?? 0)}`)
-    .replace("<!--QT_SSR_MCPS-->", () => (hasMcps ? renderSsrItemRows(state.mcps, "mcp", scope, "") : ""))
+    .replace("<!--QT_SSR_MCPS-->", () => (hasMcps ? renderSsrItemRows(state.mcps, "mcp", scope, "", prevSwitchMap) : ""))
+    .replace("/*QT_SSR_ANIMATE*/false", () => animateFlag)
     .replace("/*QT_SSR_STATE*/null", () => safeJson);
 }
 
@@ -3275,7 +3251,7 @@ async function handleRequest(msg) {
           tools: { listChanged: false },
           resources: { subscribe: false, listChanged: false },
         },
-        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.8.0" },
+        serverInfo: { name: SELF_PLUGIN_NAME, version: "1.9.0" },
       });
       try {
         readAppHtml();
@@ -3320,7 +3296,16 @@ async function handleRequest(msg) {
       try {
         const templateHtml = readAppHtml();
         const ssrState = await scanAll({ scope: "", refreshRoots: false, isMount: true });
-        const renderedHtml = renderSsrAppHtml(templateHtml, ssrState);
+        const canAnimateFromPrev =
+          Boolean(lastPresentedState.scope) &&
+          lastPresentedState.scope !== String(ssrState.selectedScope || "global") &&
+          Date.now() - lastPresentedState.atMs < 90000;
+        const renderedHtml = renderSsrAppHtml(
+          templateHtml,
+          ssrState,
+          canAnimateFromPrev ? lastPresentedState.switches : null
+        );
+        rememberPresentedState(ssrState);
         sendResult(id, {
           contents: [
             {
@@ -3345,6 +3330,7 @@ async function handleRequest(msg) {
         if (name === "open_panel") {
           const panelToken = `pt-${crypto.randomUUID()}`;
           const state = await scanAll({ scope: "", refreshRoots: false, callMeta, isMount: true });
+          rememberPresentedState(state);
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: {
@@ -3378,6 +3364,7 @@ async function handleRequest(msg) {
             followActive,
             lastActiveProjectId,
           });
+          rememberPresentedState(state);
           sendResult(id, {
             content: [{ type: "text", text: "ok" }],
             structuredContent: { ok: true, state },
@@ -3391,6 +3378,7 @@ async function handleRequest(msg) {
             Boolean(args.enabled),
             returnScope
           );
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
@@ -3403,6 +3391,7 @@ async function handleRequest(msg) {
             String(args.pluginName || ""),
             Boolean(args.enabled)
           );
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
@@ -3415,6 +3404,7 @@ async function handleRequest(msg) {
             scope === "global"
               ? await handleDisableAllGlobalPlugins()
               : await handleDisableAllProjectPlugins(scope);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "操作失败" }],
             structuredContent: result,
@@ -3424,6 +3414,7 @@ async function handleRequest(msg) {
         if (name === "toggle_skill") {
           const scope = typeof args.scope === "string" ? args.scope : "global";
           const result = await handleToggleSkill(String(args.id || ""), Boolean(args.enabled), scope);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
@@ -3437,6 +3428,7 @@ async function handleRequest(msg) {
             enabled: Boolean(args.enabled),
             scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
           });
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "全局切换失败" }],
             structuredContent: result,
@@ -3446,6 +3438,7 @@ async function handleRequest(msg) {
         if (name === "toggle_mcp") {
           const scope = typeof args.scope === "string" ? args.scope : "global";
           const result = await handleToggleMcp(String(args.id || ""), Boolean(args.enabled), scope);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? "ok" : result.error || "切换失败" }],
             structuredContent: result,
@@ -3454,6 +3447,7 @@ async function handleRequest(msg) {
         }
         if (name === "add_plugin") {
           const result = await handleAddPlugin(args);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "添加失败" }],
             structuredContent: result,
@@ -3462,6 +3456,7 @@ async function handleRequest(msg) {
         }
         if (name === "add_skill") {
           const result = await handleAddSkill(args);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "添加失败" }],
             structuredContent: result,
@@ -3470,6 +3465,7 @@ async function handleRequest(msg) {
         }
         if (name === "pack_skills_to_plugin") {
           const result = await handlePackSkillsToPlugin(args);
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "打包失败" }],
             structuredContent: result,
@@ -3489,6 +3485,7 @@ async function handleRequest(msg) {
             pluginName: String(args.pluginName || ""),
             scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
           });
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "删除失败" }],
             structuredContent: result,
@@ -3501,6 +3498,7 @@ async function handleRequest(msg) {
             dirName: String(args.dirName || ""),
             scope: typeof args.scope === "string" && args.scope ? args.scope : "global",
           });
+          if (result?.state) rememberPresentedState(result.state);
           sendResult(id, {
             content: [{ type: "text", text: result.ok ? result.message || "ok" : result.error || "删除失败" }],
             structuredContent: result,

@@ -56,6 +56,12 @@ function checkStaticPluginStructure() {
   assert.ok(!/<script[^>]+src=/i.test(html), "HTML 不得引用外部脚本");
   assert.ok(!/<link[^>]+rel=["']stylesheet["']/i.test(html), "HTML 不得引用外部样式表");
   assert.ok(html.includes("独立 Skill") && html.includes("确认添加") && html.includes("打包为插件"), "HTML 应包含插件与独立 Skill 双分区、手动添加及一键打包入口");
+  assert.ok(html.includes("search-input") && html.includes("搜索插件或独立 Skill"), "HTML 应包含搜索栏");
+  assert.ok(!html.includes("global-pill-btn"), "HTML 应已移除全局启用按钮");
+  assert.ok(
+    html.includes("transform 180ms ease-out 0ms") && html.includes("background-color 80ms ease 180ms"),
+    "开关 CSS 必须实现两阶段动效（180ms ease-out 先滑动，延迟 180ms 后 80ms 变色）"
+  );
   assert.ok(!html.includes("is-booting"), "HTML 不应再使用 opacity:0 黑屏遮罩");
   console.log("[PASS] 静态插件结构与零依赖校验通过");
 }
@@ -234,10 +240,10 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const ssrHtml = readRes.contents[0].text;
     assert.equal(readRes.contents[0].mimeType, "text/html;profile=mcp-app");
     assert.ok(ssrHtml.includes("已启用") && ssrHtml.includes("alpha-plugin") && ssrHtml.includes("zeta-plugin") && ssrHtml.includes("demo-skill"));
-    assert.ok(ssrHtml.includes("global-pill-btn"), "项目视图首帧 SSR 应直接渲染一键全局开启胶囊按钮");
-    assert.ok(ssrHtml.includes("data-key=") && ssrHtml.includes("delete-btn") && ssrHtml.includes("confirm-modal"), "SSR 应包含稳定 rowKey、删除按钮与确认弹窗");
+    assert.ok(!ssrHtml.includes("global-pill-btn"), "项目视图不应再渲染全局启用按钮");
+    assert.ok(ssrHtml.includes("search-input") && ssrHtml.includes("data-key=") && ssrHtml.includes("delete-btn") && ssrHtml.includes("confirm-modal"), "SSR 应包含搜索框、稳定 rowKey、删除按钮与确认弹窗");
     assert.ok(!ssrHtml.includes("<!--QT_SSR_"), "SSR 渲染后不应残留未替换占位符");
-    console.log("[PASS] UI 资源 MIME 与首帧 SSR 预渲染校验通过");
+    console.log("[PASS] UI 资源 MIME、搜索栏、移除全局按钮与首帧 SSR 预渲染校验通过");
 
     // 校验 open_panel 带有防闪烁版本号与唯一 panelToken
     const openRes = await client.request("tools/call", { name: "open_panel", arguments: {} });
@@ -287,6 +293,13 @@ async function checkRuntimeProtocolAndLosslessToggles() {
     const globalAlpha = globalState.plugins.find((p) => p.pluginName === "alpha-plugin");
     const projAlpha = state1.plugins.find((p) => p.pluginName === "alpha-plugin");
     assert.equal(globalAlpha.rowKey, projAlpha.rowKey, "同一插件在全局与项目视图下的 rowKey 必须一致以支持原位平滑过渡");
+
+    // 校验跨范围 SSR（上次是 global，这次 resources/read 是 sample-project）自动开启 __QT_ANIMATE_SSR__=true
+    const crossScopeSsr = (await client.request("resources/read", { uri: "ui://quick-toggle/app.html" })).contents[0].text;
+    assert.ok(
+      crossScopeSsr.includes("window.__QT_ANIMATE_SSR__=true"),
+      "跨范围重载 SSR 时应启用首帧到次帧的两阶段开关平滑过渡"
+    );
 
     const enZeta = await client.request("tools/call", {
       name: "toggle_project_plugin",

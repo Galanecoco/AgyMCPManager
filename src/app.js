@@ -5,7 +5,7 @@ import {
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
 
 const STATE_VERSION = 3;
-const app = new App({ name: "quick-toggle", version: "1.8.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.9.0" }, {});
 const LOCK_ICON_SVG =
   '<svg class="toggle-lock-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="3"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>';
 const DELETE_ICON_SVG =
@@ -14,6 +14,8 @@ const DELETE_ICON_SVG =
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
 const scopeSelectEl = document.getElementById("scope-select");
+const searchInputEl = document.getElementById("search-input");
+const searchClearBtn = document.getElementById("search-clear-btn");
 
 const pluginsCountEl = document.getElementById("plugins-count");
 const pluginsListEl = document.getElementById("plugins-list");
@@ -52,6 +54,7 @@ let pendingDeleteTarget = null;
 let pendingHostTheme = "";
 let pendingHostVars = null;
 let hostThemeSyncedSig = "";
+let searchQuery = "";
 
 // 宿主回放的面板标识（仅用于给后端定位当前属于哪个会话/项目面板，绝不渲染过期旧快照）
 let capturedPanelToken = "";
@@ -282,24 +285,6 @@ function patchItemRow(row, item, category) {
     deleteBtn.title = `删除 ${item.name}`;
   }
 
-  const globalBtn = row.querySelector(".global-pill-btn");
-  if (globalBtn) {
-    const showGlobalBtn = !isGlobalScope && (category === "plugin" || category === "skill") && !isGlobalLocked;
-    globalBtn.dataset.id = item.id || "";
-    globalBtn.dataset.key = rowKey;
-    globalBtn.dataset.category = category;
-    globalBtn.classList.toggle("is-collapsed", !showGlobalBtn);
-    if (showGlobalBtn) {
-      globalBtn.removeAttribute("tabindex");
-      globalBtn.removeAttribute("aria-hidden");
-      globalBtn.disabled = false;
-    } else {
-      globalBtn.setAttribute("tabindex", "-1");
-      globalBtn.setAttribute("aria-hidden", "true");
-    }
-    globalBtn.title = `一键全局开启 ${item.name}（所有对话与项目生效）`;
-  }
-
   const toggleBtn = row.querySelector(".toggle-switch");
   if (toggleBtn) {
     const nextCheckedStr = isChecked ? "true" : "false";
@@ -319,7 +304,7 @@ function patchItemRow(row, item, category) {
       toggleBtn.removeAttribute("aria-disabled");
       toggleBtn.setAttribute("aria-label", `${isChecked ? "关闭" : "开启"} ${item.name}`);
       toggleBtn.title = isGlobalScope
-        ? `${isChecked ? "关闭" : "一键全局开启"} ${item.name}`
+        ? `${isChecked ? "关闭" : "开启"} ${item.name}`
         : `${isChecked ? "在当前项目关闭" : "仅在当前项目开启"} ${item.name}`;
     }
   }
@@ -361,18 +346,6 @@ function createItemRow(item, category) {
     deleteBtn.dataset.category = category;
     deleteBtn.innerHTML = DELETE_ICON_SVG;
     controls.appendChild(deleteBtn);
-  }
-
-  if (category === "plugin" || category === "skill") {
-    const globalBtn = document.createElement("button");
-    globalBtn.type = "button";
-    globalBtn.className = "global-pill-btn";
-    globalBtn.dataset.action = "toggle-global";
-    globalBtn.dataset.id = item.id || "";
-    globalBtn.dataset.key = rowKey;
-    globalBtn.dataset.category = category;
-    globalBtn.textContent = "全局";
-    controls.appendChild(globalBtn);
   }
 
   const toggleBtn = document.createElement("button");
@@ -505,8 +478,95 @@ function renderState(state, { force = false } = {}) {
   mcpsSectionEl.classList.toggle("hidden", !hasMcps);
   if (hasMcps) reconcileList(mcpsListEl, state.mcps, "mcp", "");
 
+  applySearchFilter();
+
   if (!packSkillsDrawerEl.classList.contains("hidden")) {
     populatePackSkillsChecklist();
+  }
+}
+
+function matchesSearchQuery(item, q) {
+  if (!q) return true;
+  const hay = `${item?.name || ""} ${item?.pluginName || ""} ${item?.dirName || ""} ${item?.sourceLabel || ""}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function filterListContainer(container, items, category, q, emptyMatchText, countEl, enabledCount) {
+  const arr = Array.isArray(items) ? items : [];
+  const existingHint = container.querySelector(":scope > .search-empty-hint");
+
+  if (!q) {
+    for (const row of container.querySelectorAll(":scope > .item-row.is-filtered-out")) {
+      row.classList.remove("is-filtered-out");
+    }
+    if (existingHint) existingHint.remove();
+    if (countEl) countEl.textContent = `${Math.max(0, enabledCount ?? 0)}/${arr.length}`;
+    return;
+  }
+
+  const itemByKey = new Map();
+  for (const it of arr) {
+    itemByKey.set(getItemRowKey(it, category), it);
+  }
+
+  let matched = 0;
+  for (const row of container.querySelectorAll(":scope > .item-row")) {
+    const it = itemByKey.get(row.dataset.key || "");
+    const ok = it ? matchesSearchQuery(it, q) : (row.textContent || "").toLowerCase().includes(q);
+    row.classList.toggle("is-filtered-out", !ok);
+    if (ok) matched++;
+  }
+
+  if (countEl) {
+    countEl.textContent = `${matched}/${arr.length}`;
+  }
+
+  if (arr.length > 0 && matched === 0) {
+    if (!existingHint) {
+      const hint = document.createElement("div");
+      hint.className = "empty-hint search-empty-hint";
+      hint.textContent = emptyMatchText;
+      container.appendChild(hint);
+    }
+  } else if (existingHint) {
+    existingHint.remove();
+  }
+}
+
+function applySearchFilter() {
+  const q = searchQuery.trim().toLowerCase();
+  if (searchClearBtn) {
+    searchClearBtn.classList.toggle("hidden", q.length === 0);
+  }
+  const s = currentState?.summary || {};
+  filterListContainer(
+    pluginsListEl,
+    currentState?.plugins,
+    "plugin",
+    q,
+    "未找到匹配的插件",
+    pluginsCountEl,
+    s.enabledPlugins
+  );
+  filterListContainer(
+    skillsListEl,
+    currentState?.skills,
+    "skill",
+    q,
+    "未找到匹配的独立 Skill",
+    skillsCountEl,
+    s.enabledSkills
+  );
+  if (currentState?.mcps?.length) {
+    filterListContainer(
+      mcpsListEl,
+      currentState.mcps,
+      "mcp",
+      q,
+      "未找到匹配的独立 MCP",
+      mcpsCountEl,
+      s.enabledMcps
+    );
   }
 }
 
@@ -616,47 +676,6 @@ async function handleRowAction(btn) {
   btn.disabled = true;
 
   try {
-    if (action === "toggle-global") {
-      if (Boolean(item.globalEnabled)) return;
-      item.globalEnabled = true;
-      if (row) {
-        patchItemRow(row, item, category);
-      }
-
-      let result;
-      if (category === "plugin") {
-        result = await app.callServerTool({
-          name: "toggle_plugin",
-          arguments: {
-            pluginName: item.pluginName || item.name,
-            enabled: true,
-            returnScope: selectedScope,
-          },
-        });
-      } else {
-        result = await app.callServerTool({
-          name: "toggle_global_skill",
-          arguments: {
-            id: item.id,
-            dirName: item.dirName || item.name,
-            enabled: true,
-            scope: selectedScope,
-          },
-        });
-      }
-
-      const payload = result?.structuredContent;
-      if (payload?.state) {
-        renderState(payload.state, { force: true });
-      }
-      if (payload && payload.ok === false && payload.error) {
-        showToast(payload.error, false);
-      } else {
-        showToast(`已一键全局开启「${item.name}」`, true);
-      }
-      return;
-    }
-
     if (action === "toggle-scope") {
       if (selectedScope !== "global" && Boolean(item.globalEnabled)) {
         return;
@@ -1099,6 +1118,27 @@ disableAllBtn.addEventListener("click", async () => {
   }
 });
 
+searchInputEl.addEventListener("input", () => {
+  searchQuery = searchInputEl.value || "";
+  applySearchFilter();
+});
+
+searchInputEl.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && searchInputEl.value) {
+    e.stopPropagation();
+    searchInputEl.value = "";
+    searchQuery = "";
+    applySearchFilter();
+  }
+});
+
+searchClearBtn.addEventListener("click", () => {
+  searchInputEl.value = "";
+  searchQuery = "";
+  applySearchFilter();
+  searchInputEl.focus();
+});
+
 confirmCancelBtn.addEventListener("click", () => {
   closeDeleteConfirm();
 });
@@ -1147,7 +1187,7 @@ setInterval(() => {
   if (!document.hidden && isAppConnected) {
     void syncActiveProjectSilently();
   }
-}, 500);
+}, 400);
 
 app.ontoolinput = () => {
   // 保持静默，绝不覆盖首帧 SSR 画面

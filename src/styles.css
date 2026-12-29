@@ -198,6 +198,81 @@ body {
   color: var(--qt-text);
 }
 
+/* 全胶囊搜索栏（过滤插件与独立 Skill，纯色阶无边框） */
+.search-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 14px;
+  border-radius: 9999px;
+  background: var(--qt-surface-card);
+  transition: background-color 0.16s ease;
+}
+
+.search-bar:focus-within {
+  background: var(--qt-surface-high);
+}
+
+.search-icon {
+  width: 14px;
+  height: 14px;
+  color: var(--qt-text-muted);
+  flex-shrink: 0;
+}
+
+.search-input {
+  flex: 1;
+  min-width: 0;
+  height: 100%;
+  border: none;
+  background: transparent;
+  color: var(--qt-text);
+  font-family: inherit;
+  font-size: 12px;
+  outline: none;
+}
+
+.search-input::placeholder {
+  color: var(--qt-text-muted);
+  opacity: 0.85;
+}
+
+.search-input::-webkit-search-cancel-button {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
+.search-clear-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  border: none;
+  border-radius: 9999px;
+  background: var(--qt-secondary-container);
+  color: var(--qt-on-secondary-container);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: filter 0.14s ease, transform 0.12s ease;
+}
+
+.search-clear-btn:hover {
+  filter: brightness(1.1);
+}
+
+.search-clear-btn:active {
+  transform: scale(0.92);
+}
+
+.search-clear-btn.hidden {
+  display: none;
+}
+
 /* 列表分区卡片（24px 大圆角，纯色阶无硬边框） */
 .section-card {
   display: flex;
@@ -545,11 +620,15 @@ body {
   padding: 10px 12px;
   border-radius: 16px;
   background: var(--qt-surface-high);
-  transition: opacity 0.24s cubic-bezier(0.2, 0, 0, 1), background-color 0.2s ease;
+  transition: opacity 80ms ease 180ms, background-color 0.18s ease;
 }
 
 .item-row.is-disabled {
   opacity: 0.74;
+}
+
+.item-row.is-filtered-out {
+  display: none;
 }
 
 .item-main {
@@ -610,64 +689,6 @@ body {
   display: block;
 }
 
-.global-pill-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  height: 22px;
-  max-width: 56px;
-  padding: 0 8px;
-  border: none;
-  border-radius: 9999px;
-  background: var(--qt-surface);
-  color: var(--qt-text-muted);
-  font-family: inherit;
-  font-size: 10.5px;
-  font-weight: 600;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  flex-shrink: 0;
-  opacity: 1;
-  transition:
-    max-width 0.24s cubic-bezier(0.2, 0, 0, 1),
-    padding 0.24s cubic-bezier(0.2, 0, 0, 1),
-    margin-left 0.24s cubic-bezier(0.2, 0, 0, 1),
-    opacity 0.2s ease,
-    background-color 0.18s ease,
-    color 0.18s ease,
-    filter 0.15s ease,
-    transform 0.14s ease;
-}
-
-.global-pill-btn.is-collapsed {
-  max-width: 0;
-  padding-left: 0;
-  padding-right: 0;
-  margin-left: -6px;
-  opacity: 0;
-  pointer-events: none;
-}
-
-.global-pill-btn:hover:not(:disabled) {
-  color: var(--qt-text);
-  filter: brightness(1.12);
-}
-
-.global-pill-btn:active:not(:disabled) {
-  transform: scale(0.95);
-}
-
-.global-pill-btn.is-global-on {
-  background: var(--qt-secondary-container);
-  color: var(--qt-primary);
-}
-
-.global-pill-btn:disabled {
-  opacity: 0.5;
-  cursor: default;
-}
-
 .item-name {
   font-size: 13px;
   font-weight: 500;
@@ -704,7 +725,7 @@ body {
   color: var(--qt-text-muted);
 }
 
-/* Material 3 拨动开关（跨项目切换原位平滑过渡） */
+/* Material 3 拨动开关（两阶段动效：第一阶段 180ms ease-out 先滑动，第二阶段延迟 180ms 后 80ms 利落变色） */
 .toggle-switch {
   position: relative;
   display: inline-flex;
@@ -717,7 +738,7 @@ body {
   background: var(--qt-track-off);
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 0.26s cubic-bezier(0.2, 0, 0, 1), opacity 0.24s ease;
+  transition: background-color 80ms ease 180ms, opacity 80ms ease 180ms;
 }
 
 .toggle-switch[aria-checked="true"] {
@@ -734,7 +755,8 @@ body {
   background: var(--qt-thumb-off);
   color: var(--qt-primary);
   transform: translateX(0);
-  transition: transform 0.28s cubic-bezier(0.2, 0, 0, 1), background-color 0.24s ease;
+  will-change: transform;
+  transition: transform 180ms ease-out 0ms, background-color 80ms ease 180ms;
 }
 
 .toggle-switch[aria-checked="true"] .toggle-thumb {
@@ -759,7 +781,7 @@ body {
   display: block;
   opacity: 0;
   transform: scale(0.55);
-  transition: opacity 0.2s ease, transform 0.22s cubic-bezier(0.2, 0, 0, 1);
+  transition: opacity 80ms ease 180ms, transform 120ms ease-out 180ms;
 }
 
 .toggle-switch.is-locked .toggle-lock-icon {

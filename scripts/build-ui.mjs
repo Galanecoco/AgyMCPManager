@@ -48,6 +48,15 @@ const html = `<!doctype html>
       <select id="scope-select" class="scope-select" aria-label="选择全局或项目"><!--QT_SSR_SCOPE_OPTIONS--></select>
     </div>
 
+    <div class="search-bar">
+      <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="11" cy="11" r="7" />
+        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+      </svg>
+      <input id="search-input" class="search-input" type="search" placeholder="搜索插件或独立 Skill…" autocomplete="off" spellcheck="false" aria-label="搜索插件或独立 Skill" />
+      <button id="search-clear-btn" class="search-clear-btn hidden" type="button" aria-label="清空搜索" title="清空搜索">×</button>
+    </div>
+
     <section class="section-card" aria-label="插件列表">
       <div class="section-header">
         <div class="section-title-wrap">
@@ -183,7 +192,7 @@ const html = `<!doctype html>
   </div>
 
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
-  <script>window.__QT_SSR_STATE__=/*QT_SSR_STATE*/null;</script>
+  <script>window.__QT_SSR_STATE__=/*QT_SSR_STATE*/null;window.__QT_ANIMATE_SSR__=/*QT_SSR_ANIMATE*/false;if(window.__QT_ANIMATE_SSR__&&window.__QT_SSR_STATE__){requestAnimationFrame(function(){requestAnimationFrame(function(){var st=window.__QT_SSR_STATE__,isG=(st.selectedScope||"global")==="global";var apply=function(arr,cat){if(!arr)return;for(var i=0;i<arr.length;i++){var it=arr[i],k=it.rowKey||(cat+":"+(it.name||"").toLowerCase());var row=document.querySelector('.item-row[data-key="'+k.replace(/"/g,'\\"')+'"]');if(!row)continue;var lk=!isG&&(cat==="plugin"||cat==="skill")&&!!it.globalEnabled;var ck=lk||!!it.enabled;row.classList.toggle("is-disabled",!ck);var sw=row.querySelector(".toggle-switch");if(sw){sw.classList.toggle("is-locked",lk);sw.disabled=lk;if(lk)sw.setAttribute("aria-disabled","true");else sw.removeAttribute("aria-disabled");sw.setAttribute("aria-checked",ck?"true":"false");}}};apply(st.plugins,"plugin");apply(st.skills,"skill");apply(st.mcps,"mcp");});});}</script>
   <script type="module">${safeJs}</script>
 </body>
 </html>
