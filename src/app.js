@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
-const app = new App({ name: "quick-toggle", version: "1.3.0" }, {});
+const app = new App({ name: "quick-toggle", version: "1.4.0" }, {});
 
 const summaryEl = document.getElementById("summary-text");
 const refreshBtn = document.getElementById("refresh-btn");
@@ -20,7 +20,9 @@ const toastEl = document.getElementById("toast");
 
 let currentState = null;
 let selectedScope = "global";
+let lastActiveProjectId = null;
 let isLoading = false;
+let isSyncingSilent = false;
 let toastTimer = null;
 let initialDataReceived = false;
 
@@ -115,7 +117,6 @@ function createItemRow(item, category) {
 
   toggleBtn.addEventListener("click", async () => {
     const nextEnabled = !item.enabled;
-    // 0ms 乐观更新，丝滑响应
     item.enabled = nextEnabled;
     toggleBtn.setAttribute("aria-checked", nextEnabled ? "true" : "false");
     row.classList.toggle("is-disabled", !nextEnabled);
@@ -207,6 +208,9 @@ function renderState(state) {
   if (!state) return;
   currentState = state;
   initialDataReceived = true;
+  if (typeof state.activeProjectId === "string") {
+    lastActiveProjectId = state.activeProjectId;
+  }
 
   renderScopeOptions(state);
 
@@ -227,13 +231,13 @@ function renderState(state) {
   if (hasMcps) renderList(mcpsListEl, state.mcps, "mcp", "");
 }
 
-async function refreshList(scope = selectedScope, forceRefresh = false) {
+async function refreshList(scope = selectedScope, refreshRoots = false) {
   if (isLoading) return;
   setRefreshing(true);
   try {
     const result = await app.callServerTool({
       name: "list_items",
-      arguments: { scope: scope || "", forceRefresh },
+      arguments: { scope: scope || "", refreshRoots },
     });
     if (result?.structuredContent?.state) {
       renderState(result.structuredContent.state);
@@ -242,6 +246,43 @@ async function refreshList(scope = selectedScope, forceRefresh = false) {
     showToast(`刷新失败：${err?.message || "请重试"}`, false);
   } finally {
     setRefreshing(false);
+  }
+}
+
+/**
+ * 静默检测当前活动项目是否切换（如切进 KeyFlow 或切回非项目对话）
+ * 仅在项目变化时自动切换下拉框并刷新列表，不影响手动浏览其他项目。
+ */
+async function syncActiveProjectSilently() {
+  if (isLoading || isSyncingSilent || document.hidden) return;
+  isSyncingSilent = true;
+  try {
+    const probe = await app.callServerTool({
+      name: "list_items",
+      arguments: { scope: selectedScope, refreshRoots: true },
+    });
+    const nextState = probe?.structuredContent?.state;
+    if (!nextState) return;
+
+    const nextActive = nextState.activeProjectId || "global";
+    if (lastActiveProjectId !== null && nextActive !== lastActiveProjectId) {
+      // 宿主切换了项目或切回了非项目对话 -> 自动切到新范围
+      lastActiveProjectId = nextActive;
+      selectedScope = nextActive;
+      const switched = await app.callServerTool({
+        name: "list_items",
+        arguments: { scope: nextActive, refreshRoots: false },
+      });
+      if (switched?.structuredContent?.state) {
+        renderState(switched.structuredContent.state);
+      }
+    } else if (nextActive !== selectedScope && lastActiveProjectId === null) {
+      renderState(nextState);
+    }
+  } catch {
+    // 静默忽略
+  } finally {
+    isSyncingSilent = false;
   }
 }
 
@@ -275,6 +316,24 @@ disableAllBtn.addEventListener("click", async () => {
   }
 });
 
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && initialDataReceived) {
+    void syncActiveProjectSilently();
+  }
+});
+
+window.addEventListener("focus", () => {
+  if (initialDataReceived) {
+    void syncActiveProjectSilently();
+  }
+});
+
+setInterval(() => {
+  if (!document.hidden && initialDataReceived) {
+    void syncActiveProjectSilently();
+  }
+}, 2500);
+
 app.ontoolinput = () => {
   if (!currentState) summaryEl.textContent = "加载中…";
 };
@@ -293,10 +352,9 @@ async function init() {
   await app.connect();
   applyTheme(app.getHostContext());
 
-  // 仅当宿主 1.2 秒内未推送 toolresult 时才兜底拉取一次，避免双重请求卡顿
   setTimeout(() => {
     if (!initialDataReceived) {
-      void refreshList("", false);
+      void refreshList("", true);
     }
   }, 1200);
 }
