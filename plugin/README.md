@@ -1,11 +1,14 @@
-# 快捷开关（quick-toggle）
+# 快捷开关 (quick-toggle)
 
-极简、纯中文、零 token 占用的 Antigravity 本地侧边栏插件与独立 Skill 开关面板。
+极简、纯中文、零 Token 占用的 Antigravity 本地侧边栏插件与独立 Skill 开关面板（当前版本：`v1.9.0`）。
 
-## 核心特性
+A minimal, zero-token-overhead Antigravity local sidebar plugin for managing Plugins, standalone Skills, and standalone MCP servers per scope (Global & per-Project).
 
-- **零 Token 占用**：所有 MCP 工具均设置 `_meta.ui.visibility = ["app"]`，不向 AI 模型暴露任何工具，不包含任何额外的 Skills、Rules、Agents 或 Hooks。
-- **自动跟随新建对话工作区与项目会话**：无论是点击项目打开对话、在新建对话中切换项目工作区下拉框，还是打开已有项目对话，面板都会自动将「范围」切换到对应项目；普通非项目对话自动定位到「全局（普通对话默认）」。
-- **无闪烁丝滑切换**：彻底屏蔽宿主切换标签时回放的历史旧快照，毫秒级呈现最新列表，不再出现散装 Skill 闪现后再合并的延迟现象。
-- **全机统一汇聚**：自动汇总全局插件、内置插件（如 Swarm）以及任意项目专属插件（如 AWS 项目内的自定义插件），在所有项目中均可按需一键独立开启或关闭（写入该项目 `.agents/plugins/`）。
-- **手动添加插件与独立 Skill**：界面固定展示「插件」与「独立 Skill」双分区，均可一键从本地文件夹/Markdown 文件导入（支持将普通 Skill 文件夹自动打包为标准插件）或直接在面板内新建。
+## 核心特性 / Key Features
+
+- **零 Token 占用 / Zero Token Overhead**：所有 MCP 工具均设置 `_meta.ui.visibility = ["app"]`，不向 AI 模型暴露任何工具。
+- **按项目独立开关 / Per-Project Toggling**：全局与各项目视图统一汇聚，项目开关直接写入 `.agents/plugins/`；全局已开启项在项目视图中锁定为开启状态（带小锁图标）。
+- **鼠标点击优先跟随 / Click-Priority Auto-Follow**：点击项目切到该项目（即使无对话或仅归档对话），点击对话切到所属项目或全局。
+- **固定 A–Z 排序与两阶段动效 / Fixed A–Z Order & Two-Stage Switch**：固定排序不跳动；滑块先平滑位移 `180ms`，到达终点后再变色 `80ms`。
+- **实时搜索与安全删除 / Instant Search & Safe Deletion**：内置实时搜索栏，支持二次确认弹窗安全删除自定义插件与独立 Skill。
+- **无损开关与手动导入 / Lossless Toggles & Manual Import**：支持导入本地插件、独立 Skill 及多 Skill 自动打包，独立 Skill 与 MCP 开关均为无损操作。
